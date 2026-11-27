@@ -2,9 +2,11 @@ package plugins
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -850,13 +852,26 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	// Returning an error here made the stage fail on every boot after the
 	// first one. See kairos-io/kairos#4685.
 	if size == 0 && requestedSize <= currentSize {
-		// Already spans the rest of the disk. Return without touching the
-		// partition table, udev, or the filesystem: grow-to-max on a
-		// filesystem that already fills its partition is a no-op, and the
-		// ephemeral mount it takes to reach the ioctl races with the mount
-		// tree the initramfs is building at the same time.
-		l.Debugf("Partition already spans the rest of the disk (%d bytes), nothing to expand", currentSize)
+		// Already spans the rest of the disk. If the filesystem fills it too,
+		// return without touching the partition table, udev, or the
+		// filesystem: grow-to-max would be a no-op, and the ephemeral mount
+		// it takes to reach the ioctl races with the mount tree the
+		// initramfs is building at the same time.
+		if !extFilesystemShort(d, part) {
+			l.Debugf("Partition already spans the rest of the disk (%d bytes), nothing to expand", currentSize)
+			_ = d.Close()
+			return nil
+		}
+		// An earlier boot can grow the partition and fail before the
+		// filesystem, and nothing else would ever grow it.
+		l.Debugf("Partition already spans the rest of the disk, growing the filesystem that does not fill it")
+		unlock()
+		device := partitionDevicePath(resolveDevicePath(dev.Device), part.Index)
 		_ = d.Close()
+		// An error here would repeat on every boot, so it must not fail the stage.
+		if err := DefaultGrowFsToMax.GrowFSToMax(device, Ext4); err != nil {
+			l.Warnf("Could not grow the filesystem on %s to fill its partition: %s", device, err)
+		}
 		return nil
 	}
 	// A fixed size smaller than the current one is a shrink, which we do not do.
@@ -922,16 +937,51 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 		return fmt.Errorf("could not detect filesystem type: %w", err)
 	}
 
-	resolvedDevPath, err := filepath.EvalSymlinks(dev.Device)
-	if err != nil {
-		// If resolving symlinks fails, fall back to the original device path
-		resolvedDevPath = dev.Device
-	}
-
-	device := partitionDevicePath(resolvedDevPath, partNumber)
+	device := partitionDevicePath(resolveDevicePath(dev.Device), partNumber)
 	_ = d.Close()
 
 	return DefaultGrowFsToMax.GrowFSToMax(device, filesystem)
+}
+
+// resolveDevicePath follows symlinks, falling back to the path as given.
+func resolveDevicePath(path string) string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return path
+	}
+	return resolved
+}
+
+// extFilesystemShort reports whether part holds an ext2/3/4 filesystem that
+// ends at least one block group before the partition does.
+func extFilesystemShort(d *disk.Disk, part *gpt.Partition) bool {
+	sb := make([]byte, 1024)
+	if _, err := d.Backend.ReadAt(sb, int64(part.Start)*d.LogicalBlocksize+1024); err != nil {
+		return false
+	}
+	if binary.LittleEndian.Uint16(sb[0x38:]) != 0xEF53 {
+		return false
+	}
+	logBlockSize := binary.LittleEndian.Uint32(sb[0x18:])
+	if logBlockSize > 6 { // 64 KiB, the largest block size e2fsprogs creates
+		return false
+	}
+	blockSize := uint64(1024) << logBlockSize
+	partBlocks := part.Size / blockSize
+	blocks := uint64(binary.LittleEndian.Uint32(sb[0x04:]))
+	if binary.LittleEndian.Uint32(sb[0x60:])&0x80 != 0 { // INCOMPAT_64BIT
+		blocks |= uint64(binary.LittleEndian.Uint32(sb[0x150:])) << 32
+	} else {
+		partBlocks = min(partBlocks, math.MaxUint32)
+	}
+	// mke2fs and resize2fs drop a tail group smaller than its own overhead,
+	// so a gap under one group may never close and must not trigger a grow
+	// on every boot.
+	blocksPerGroup := uint64(binary.LittleEndian.Uint32(sb[0x20:]))
+	if blocksPerGroup == 0 || blocks >= partBlocks {
+		return false
+	}
+	return partBlocks-blocks >= blocksPerGroup
 }
 
 func (dev *Disk) MatchPartitionFSLabel(label string) bool {
