@@ -1,6 +1,8 @@
 package plugins_test
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -631,6 +633,106 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(table3.Partitions).To(HaveLen(1))
 			Expect(table3.Partitions[0].Size).To(Equal(maxExpandToAllSize))
+		})
+		It("Grows an ext filesystem that does not fill a partition already at max", func() {
+			grows := 0
+			var growErr error
+			DefaultGrowFsToMax = MockGrowFSToMax{func(device string, filesystem string) error {
+				grows++
+				Expect(filesystem).To(Equal(Ext4))
+				return growErr
+			}}
+			testConsole := console.New()
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			testConsole.AddCmd(console.CmdMock{Cmd: fmt.Sprintf("mkfs.ext2 /tmp/go-vfs-.*%s1", devicePath), UseRegexp: true})
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			Expect(Layout(l, schema.Stage{
+				Layout: schema.Layout{
+					Device: &schema.Device{Path: devicePath},
+					Parts:  []schema.Partition{{PLabel: label, Size: 512}},
+				},
+			}, fs, testConsole)).To(Succeed())
+			expand := schema.Stage{Layout: schema.Layout{Device: &schema.Device{Path: devicePath}, Expand: &schema.Expand{}}}
+			By("failing the stage when the grow that follows a partition grow fails")
+			growErr = errors.New("grow failed")
+			Expect(Layout(l, expand, fs, testConsole)).To(MatchError(ContainSubstring("grow failed")))
+			Expect(grows).To(Equal(1))
+			growErr = nil
+
+			partBlocks := uint32(maxExpandToAllSize / 4096)
+			writeSuperblock := func(blocks, blocksPerGroup uint32) {
+				sb := make([]byte, 1024)
+				binary.LittleEndian.PutUint32(sb[0x04:], blocks)
+				binary.LittleEndian.PutUint32(sb[0x18:], 2)
+				binary.LittleEndian.PutUint32(sb[0x20:], blocksPerGroup)
+				binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
+				f, err := os.OpenFile(rawDevicePath, os.O_RDWR, 0)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = f.WriteAt(sb, int64(reservedSectorsInBytes)+1024)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(f.Close()).To(Succeed())
+			}
+			patchSuperblock := func(offset int64, value uint32) {
+				v := make([]byte, 4)
+				binary.LittleEndian.PutUint32(v, value)
+				f, err := os.OpenFile(rawDevicePath, os.O_RDWR, 0)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = f.WriteAt(v, int64(reservedSectorsInBytes)+1024+offset)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(f.Close()).To(Succeed())
+			}
+
+			By("leaving behind an ext4 superblock of 1000 4K blocks, as a boot that failed before the grow does")
+			writeSuperblock(1000, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(2))
+
+			By("growing it when it ends exactly one block group short")
+			writeSuperblock(partBlocks-32768, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("leaving it alone when it ends less than a block group short, as mke2fs leaves a dropped tail group")
+			writeSuperblock(partBlocks-32767, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			writeSuperblock(partBlocks-256, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("leaving it alone when the superblock has no block group size")
+			writeSuperblock(1000, 0)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("leaving it alone when the block size is out of range")
+			writeSuperblock(1000, 32768)
+			patchSuperblock(0x18, 64)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			patchSuperblock(0x18, 7)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("reading the high block count word only on a 64bit filesystem")
+			writeSuperblock(1000, 32768)
+			patchSuperblock(0x150, 1)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(4))
+			patchSuperblock(0x60, 0x80)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(4))
+
+			By("logging and passing the stage when the catch-up grow fails")
+			writeSuperblock(1000, 32768)
+			growErr = errors.New("grow failed")
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(5))
+			growErr = nil
+
+			By("not growing it again once it fills the partition")
+			writeSuperblock(partBlocks, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(5))
+			Expect(testConsole.Cmds.Len()).To(Equal(0))
 		})
 		It("Expands last partition after creating the partitions", func() {
 			testConsole := console.New()
