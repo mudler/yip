@@ -1134,7 +1134,12 @@ func kernelAddPartitions(l logger.Interface, d *disk.Disk, partitionsToFormat []
 					part.PartNumber)
 				continue
 			}
+			// Devices that take no partitions this way, device-mapper among
+			// them, answer EINVAL, and the layout can still succeed on them.
+			l.Warnf("Kernel refused to add partition %d: %s", part.PartNumber, err)
+			continue
 		}
+		l.Debugf("Kernel added partition %d", part.PartNumber)
 	}
 	// fsync the disk to ensure all changes are written
 	if err := unix.Fsync(int(fd)); err != nil {
