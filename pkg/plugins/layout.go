@@ -753,11 +753,16 @@ func partitionDevicePath(basedevice string, partNum int) string {
 // It expects the disk to be already partitioned.
 // It expects the disk to not be open by any other process.
 func formatPartition(part Partition, basedevice string, console Console) (string, error) {
-	device := partitionDevicePath(basedevice, part.PartNumber)
-	// We could be also getting here a /dev/disk/by-whatever path, in that case, dont touch it, pass it directly
+	// A /dev/disk/by-* link names the whole disk, so the partition device has
+	// to be built from the disk it points to.
 	if strings.Contains(basedevice, "/dev/disk/") && strings.Contains(basedevice, "/by-") {
-		device = basedevice
+		resolved, err := filepath.EvalSymlinks(basedevice)
+		if err != nil {
+			return "", fmt.Errorf("could not resolve disk link %s: %w", basedevice, err)
+		}
+		basedevice = resolved
 	}
+	device := partitionDevicePath(basedevice, part.PartNumber)
 
 	mkfs := MkfsCall{part: part, customOpts: []string{}, dev: device}
 	return mkfs.Apply(console)

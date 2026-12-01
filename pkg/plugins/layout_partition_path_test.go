@@ -1,7 +1,12 @@
 package plugins
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+
+	consoletests "github.com/mudler/yip/tests/console"
 )
 
 func TestPartitionDevicePath(t *testing.T) {
@@ -56,5 +61,25 @@ func TestPartitionDevicePath(t *testing.T) {
 				t.Errorf("partitionDevicePath(%q, %d) = %q, want %q", tt.device, tt.partNum, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestFormatPartitionFailsOnUnresolvableDiskLink(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dev", "disk", "by-id")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "ata-DISK-1")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), link); err != nil {
+		t.Fatal(err)
+	}
+	console := &consoletests.TestConsole{}
+
+	_, err := formatPartition(Partition{PartNumber: 1, FileSystem: "ext4"}, link, console)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("formatPartition() error = %v, want the link resolution error", err)
+	}
+	if len(console.Commands) != 0 {
+		t.Errorf("formatPartition() ran %q, want no commands", console.Commands)
 	}
 }
