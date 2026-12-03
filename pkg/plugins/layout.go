@@ -888,13 +888,23 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	// The partition map of a device-mapper disk keeps its old size until
 	// kpartx updates it, and the filesystem cannot grow into space the map
 	// does not cover.
-	if sysfsBlock.isDeviceMapper(dev.Device) {
+	isDM := sysfsBlock.isDeviceMapper(dev.Device)
+	if isDM {
 		if out, err := console.Run("kpartx -u " + dev.Device); err != nil {
 			_ = d.Close()
 			return fmt.Errorf("could not update the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
 		}
 	}
 	_, _ = console.Run("udevadm trigger && udevadm settle")
+	// The filesystem is read through the disk below, but it was written through
+	// the partition device. The kernel caches each device separately, so the disk
+	// can still hold the zeros it read before the filesystem was made.
+	if isDM {
+		if err := dropBufferCache(d); err != nil {
+			_ = d.Close()
+			return fmt.Errorf("could not flush the buffers of %s: %w", dev.Device, err)
+		}
+	}
 
 	// Now resize the underlying filesystem
 	filesystem, err := DefaultFilesystemDetector.DetectFileSystemType(part, d)
@@ -1067,6 +1077,23 @@ func GetParts(d *disk.Disk) []Partition {
 		})
 	}
 	return parts
+}
+
+// dropBufferCache discards the cached blocks of the disk (BLKFLSBUF). A disk
+// image file has no buffers of its own, so there is nothing to drop.
+func dropBufferCache(d *disk.Disk) error {
+	info, err := d.Backend.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeDevice == 0 {
+		return nil
+	}
+	f, err := d.Backend.Sys()
+	if err != nil {
+		return err
+	}
+	return unix.IoctlSetInt(int(f.Fd()), unix.BLKFLSBUF, 0)
 }
 
 // partitionDisk writes the table to the disk. The kernel does not scan a
