@@ -42,14 +42,15 @@ const (
 	fat32MagicOffset2        = 90
 	fat16Magic               = "FAT"
 	fat32Magic               = "FAT32"
-	btrfsMagicOffset1        = 0x40
-	btrfsMagicOffset2        = 0x48
-	btrfsMagic               = "_BHRfS_M"
-	xfsMagicOffset1          = 0
-	xfsMagicOffset2          = 4
-	xfsMagic                 = "XFSB"
-	swapMagicSignature       = "SWAPSPACE2"
-	OneMiBInBytes            = 1024 * 1024
+	// The btrfs superblock starts 64 KiB into the partition, its magic is 64
+	// bytes into the superblock.
+	btrfsMagicOffset   = 0x10000 + 0x40
+	btrfsMagic         = "_BHRfS_M"
+	xfsMagicOffset1    = 0
+	xfsMagicOffset2    = 4
+	xfsMagic           = "XFSB"
+	swapMagicSignature = "SWAPSPACE2"
+	OneMiBInBytes      = 1024 * 1024
 	// gptTailSectors is the space at the end of the disk reserved for the backup
 	// GPT: 1 sector for the header plus 32 sectors for the 128 entries partition
 	// array. The last sector a partition may use is therefore LastS-34.
@@ -164,8 +165,9 @@ func (RealFilesystemDetector) DetectFileSystemType(part *gpt.Partition, d *disk.
 		return Fat, nil
 	}
 
-	// btrfs: "_BHRfS_M" at offset 0x40
-	if len(buf) > 0x47 && bytes.Equal(buf[btrfsMagicOffset1:btrfsMagicOffset2], []byte(btrfsMagic)) {
+	// btrfs: "_BHRfS_M" in the superblock at 64 KiB, beyond the buffer read above
+	btrfsBuf := make([]byte, len(btrfsMagic))
+	if _, err := d.Backend.ReadAt(btrfsBuf, startOffset+btrfsMagicOffset); err == nil && bytes.Equal(btrfsBuf, []byte(btrfsMagic)) {
 		return Btrfs, nil
 	}
 
