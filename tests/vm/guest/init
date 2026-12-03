@@ -7,6 +7,7 @@
 #   yip_scenario=multipath  the host attached one image twice, multipathd merges
 #                           the two paths into one device-mapper disk
 #   yip_scenario=plain      the host attached a SCSI, an NVMe and a virtio disk
+#   yip_scenario=twodisks   two virtio disks that each get a partition with the same name
 #   yip_scenario=luks       like plain, but the filesystem is inside a LUKS volume
 #   yip_scenario=luks-dm    like loop, but the filesystem is inside a LUKS volume
 #
@@ -52,7 +53,7 @@ loop|luks-dm)
   udevadm settle
   mapname=mp
   ;;
-plain|luks)
+plain|luks|twodisks)
   modprobe -a nvme virtio_blk 2>/dev/null
   udevadm settle
   ;;
@@ -80,7 +81,7 @@ CONF
   ;;
 esac
 
-if [ "$scenario" != plain ] && [ "$scenario" != luks ]; then
+if [ "$scenario" != plain ] && [ "$scenario" != luks ] && [ "$scenario" != twodisks ]; then
   diskdm=$(dmsetup info -c --noheadings -o blkdevname "$mapname")
   diskuuid=$(cat "/sys/class/block/$diskdm/dm/uuid" 2>/dev/null)
   echo "dm disk: /dev/mapper/$mapname is $diskdm, uuid $diskuuid"
@@ -234,6 +235,84 @@ YAML
 if [ "$scenario" = luks ]; then
   by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
   luks_test _virtio "$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRT0001)")" label_device
+  finish
+fi
+
+# Both disks get a partition named "data" (the GPT partition name behind
+# /dev/disk/by-partlabel/data), with a different filesystem label. That link
+# can point to only one of them, and the second disk must still be formatted
+# and nothing on the first one touched.
+if [ "$scenario" = twodisks ]; then
+  by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
+  disk_a=$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRTA001)")
+  disk_b=$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRTB001)")
+  for pair in "$disk_a AAAA" "$disk_b BBBB"; do
+    set -- $pair
+    cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $1
+          init_disk: true
+        add_partitions:
+          - fsLabel: $2
+            pLabel: data
+            filesystem: ext4
+            size: 100
+YAML
+    yip -s default /tmp/add.yaml || fail add_partitions_twodisks
+    udevadm settle
+  done
+  ls -l /dev/disk/by-partlabel
+  label_of() { dumpe2fs -h "$1" 2>&1 | awk -F': *' '/^Filesystem volume name/{print $2}'; }
+  echo "${disk_a}1 is '$(label_of ${disk_a}1)', ${disk_b}1 is '$(label_of ${disk_b}1)'"
+  if [ "$(label_of ${disk_a}1)" = AAAA ]; then pass first_disk_untouched; else fail first_disk_untouched; fi
+  if [ "$(label_of ${disk_b}1)" = BBBB ]; then pass second_disk_formatted; else fail second_disk_formatted; fi
+
+  # Install again on the first disk while the second one holds a "data"
+  # partition, the second disk must keep its filesystem.
+  cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $disk_a
+          init_disk: true
+        add_partitions:
+          - fsLabel: AAAA2
+            pLabel: data
+            filesystem: ext4
+            size: 100
+YAML
+  yip -s default /tmp/add.yaml || fail reinstall_first_disk
+  udevadm settle
+  ls -l /dev/disk/by-partlabel
+  echo "after the reinstall: ${disk_a}1 is '$(label_of ${disk_a}1)', ${disk_b}1 is '$(label_of ${disk_b}1)'"
+  if [ "$(label_of ${disk_a}1)" = AAAA2 ] && [ "$(label_of ${disk_b}1)" = BBBB ]; then pass reinstall_first_disk; else fail reinstall_first_disk; fi
+
+  cat >/tmp/expand.yaml <<'YAML'
+stages:
+  default:
+    - name: grow the partition of the second disk
+      layout:
+        device:
+          label: BBBB
+        expand_partition:
+          size: 200
+YAML
+  if yip -s default /tmp/expand.yaml; then
+    bytes=$(blockdev --getsize64 ${disk_b}1)
+    if [ "$bytes" -ge $((190 * 1024 * 1024)) ] && [ "$(blockdev --getsize64 ${disk_a}1)" -lt $((150 * 1024 * 1024)) ]; then
+      pass expand_second_disk
+    else
+      fail expand_second_disk
+    fi
+  else
+    fail expand_second_disk
+  fi
   finish
 fi
 

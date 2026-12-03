@@ -130,6 +130,34 @@ func TestLayoutLeavesAnEncryptedPersistentPartitionAlone(t *testing.T) {
 	})
 }
 
+// TestLayoutOnTwoDisksWithTheSamePartitionName gives two disks a partition with
+// the same name. /dev/disk/by-partlabel/<name> is global and can point to the
+// partition of either disk, so the partition to format has to be found through
+// the disk that was asked for.
+func TestLayoutOnTwoDisksWithTheSamePartitionName(t *testing.T) {
+	dir := t.TempDir()
+	args := []string{}
+	for i, serial := range []string{"YIPVIRTA001", "YIPVIRTB001"} {
+		image := filepath.Join(dir, fmt.Sprintf("disk%d.img", i))
+		f, err := os.Create(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(512 << 20); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		args = append(args,
+			"-drive", fmt.Sprintf("if=none,id=virt%d,format=raw,file=%s", i, image),
+			"-device", fmt.Sprintf("virtio-blk-pci,drive=virt%d,serial=%s", i, serial),
+		)
+	}
+	log := bootGuest(t, "twodisks", args)
+	for _, step := range []string{"first_disk_untouched", "second_disk_formatted", "reinstall_first_disk", "expand_second_disk"} {
+		expectPass(t, log, step)
+	}
+}
+
 func expectPass(t *testing.T, log, step string) {
 	t.Helper()
 	if !strings.Contains(log, "VM-RESULT PASS "+step) {
