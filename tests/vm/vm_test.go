@@ -244,6 +244,34 @@ func TestLayoutAfterARebootFindsThePartitionAgain(t *testing.T) {
 	})
 }
 
+// TestLayoutOnAMultipathDiskWithAFailedPath takes one of the two paths offline
+// before yip runs. All I/O on that path fails, multipath has to carry the layout
+// through the other one.
+func TestLayoutOnAMultipathDiskWithAFailedPath(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "multipath.img")
+	f, err := os.Create(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(512 << 20); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	args := []string{}
+	for i := 0; i < 2; i++ {
+		args = append(args,
+			"-drive", fmt.Sprintf("if=none,id=path%d,file=%s,format=raw,file.locking=off", i, image),
+			"-device", fmt.Sprintf("virtio-scsi-pci,id=ctl%d", i),
+			"-device", fmt.Sprintf("scsi-hd,bus=ctl%d.0,drive=path%d,serial=YIPMPATH0001,wwn=0x5000c50015ea71ac,share-rw=on", i, i),
+		)
+	}
+	log := bootGuest(t, "multipath yip_pathfail=1", args)
+	for _, step := range []string{"multipath_map", "path_offline", "path_unusable", "add_partitions", "expand_partition"} {
+		expectPass(t, log, step)
+	}
+}
+
 func expectPass(t *testing.T, log, step string) {
 	t.Helper()
 	if !strings.Contains(log, "VM-RESULT PASS "+step) {

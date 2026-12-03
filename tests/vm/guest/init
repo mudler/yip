@@ -12,6 +12,8 @@
 #   yip_phase=1|2          with the multipath and plain scenarios: 1 only adds the
 #                           partition, 2 only grows it. The host boots the guest
 #                           twice with the same disks, so 2 runs after a reboot.
+#   yip_pathfail=1         with the multipath scenario: one of the two paths is taken
+#                           offline before yip runs
 #   yip_scenario=twodisks   two virtio disks that each get a partition with the same name
 #   yip_scenario=luks       like plain, but the filesystem is inside a LUKS volume
 #   yip_scenario=luks-dm    like loop, but the filesystem is inside a LUKS volume
@@ -37,11 +39,13 @@ finish() {
 scenario=loop
 fstype=ext4
 phase=
+pathfail=
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     yip_scenario=*) scenario=${arg#yip_scenario=} ;;
     yip_fs=*) fstype=${arg#yip_fs=} ;;
     yip_phase=*) phase=${arg#yip_phase=} ;;
+    yip_pathfail=1) pathfail=1 ;;
   esac
 done
 
@@ -106,6 +110,17 @@ if [ "$scenario" = multipath ]; then
   else
     fail multipath_map
   fi
+fi
+
+# One path goes away: the kernel refuses all I/O on it, multipath has to carry
+# on through the other one.
+if [ "$scenario" = multipath ] && [ -n "$pathfail" ]; then
+  failed=$(ls "/sys/class/block/$diskdm/slaves" | head -1)
+  echo offline >"/sys/block/$failed/device/state"
+  echo "path $failed is $(cat /sys/block/$failed/device/state)"
+  if [ "$(cat /sys/block/$failed/device/state)" = offline ]; then pass path_offline; else fail path_offline; fi
+  # Reading the path itself must fail, so the layout cannot be using it.
+  if dd if=/dev/$failed of=/dev/null bs=512 count=1 2>/dev/null; then fail path_unusable; else pass path_unusable; fi
 fi
 
 # xfs refuses to be made smaller than 300 MB, so the other filesystems start
@@ -378,5 +393,6 @@ if [ "$scenario" = plain ]; then
 fi
 
 layout_test "" "/dev/disk/by-id/dm-uuid-$diskuuid" DATA data_device
+[ "$scenario" = multipath ] && { echo "multipath map after the layout:"; multipath -ll 2>&1; }
 
 finish
