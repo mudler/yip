@@ -745,8 +745,7 @@ func backingDevice(root, devPath string) (backing string, isMapper bool, err err
 	current := devPath
 	for depth := 0; depth < maxMapperDepth; depth++ {
 		sysDev := filepath.Join(root, "sys/class/block", filepath.Base(current))
-		// Only device-mapper devices have a dm/ directory in sysfs.
-		if _, err := os.Stat(filepath.Join(sysDev, "dm")); err != nil {
+		if !IsDeviceMapperDiskIn(filepath.Join(root, "sys/class/block"), current) {
 			return current, isMapper, nil
 		}
 		isMapper = true

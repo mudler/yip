@@ -86,7 +86,7 @@ func TestFormatPartitionFailsOnUnresolvableDiskLink(t *testing.T) {
 }
 
 // useFakeSysfs points the partition lookup at a fake sysfs tree.
-func useFakeSysfs(t *testing.T, f *fakeSysfs) {
+func useFakeSysfs(t *testing.T, f *fakeSysClassBlock) {
 	t.Helper()
 	prev := sysClassBlock
 	sysClassBlock = f.root
@@ -103,7 +103,7 @@ func commandsContain(console *consoletests.TestConsole, want string) bool {
 }
 
 func TestFormatPartitionUsesTheDeviceSysfsReports(t *testing.T) {
-	f := newFakeSysfs(t)
+	f := newFakeSysClassBlock(t)
 	f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
 	useFakeSysfs(t, f)
 
@@ -134,7 +134,7 @@ func TestFormatPartitionUsesTheDeviceSysfsReports(t *testing.T) {
 }
 
 func TestFormatPartitionFallsBackToTheNameForImageFiles(t *testing.T) {
-	useFakeSysfs(t, newFakeSysfs(t))
+	useFakeSysfs(t, newFakeSysClassBlock(t))
 	disk := filepath.Join(t.TempDir(), "disk.img")
 	if err := os.WriteFile(disk, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -151,7 +151,7 @@ func TestFormatPartitionFallsBackToTheNameForImageFiles(t *testing.T) {
 }
 
 func TestFormatPartitionFailsWhenTheKernelHasNoSuchPartition(t *testing.T) {
-	f := newFakeSysfs(t)
+	f := newFakeSysClassBlock(t)
 	f.dmDisk("dm-0", "mpath-3600a0")
 	useFakeSysfs(t, f)
 	disk := filepath.Join(t.TempDir(), "dm-0")

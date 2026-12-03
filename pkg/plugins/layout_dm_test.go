@@ -59,7 +59,7 @@ func TestAddPartitionsCreatesPartitionMapsOnDeviceMapperDisks(t *testing.T) {
 	l.SetOutput(io.Discard)
 	dev := newGPTImage(t, "dm-0")
 
-	f := newFakeSysfs(t)
+	f := newFakeSysClassBlock(t)
 	f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
 	useFakeSysfs(t, f)
 
@@ -83,7 +83,7 @@ func TestAddPartitionsDoesNotRunKpartxOnPlainDisks(t *testing.T) {
 	l := logrus.New()
 	l.SetOutput(io.Discard)
 	dev := newGPTImage(t, "disk.img")
-	useFakeSysfs(t, newFakeSysfs(t))
+	useFakeSysfs(t, newFakeSysClassBlock(t))
 
 	console := &consoletests.TestConsole{}
 	parts := []schema.Partition{{PLabel: "data", Size: 100, FileSystem: "ext4"}}
@@ -116,7 +116,7 @@ func TestExpandLastPartitionUpdatesThePartitionMapOfDeviceMapperDisks(t *testing
 	l := logrus.New()
 	l.SetOutput(io.Discard)
 	dev := newGPTImage(t, "dm-0")
-	f := newFakeSysfs(t)
+	f := newFakeSysClassBlock(t)
 	f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
 	useFakeSysfs(t, f)
 
@@ -149,7 +149,7 @@ func TestExpandLastPartitionDoesNotRunKpartxOnPlainDisks(t *testing.T) {
 	l := logrus.New()
 	l.SetOutput(io.Discard)
 	dev := newGPTImage(t, "disk.img")
-	useFakeSysfs(t, newFakeSysfs(t))
+	useFakeSysfs(t, newFakeSysClassBlock(t))
 	if err := dev.AddPartitions([]schema.Partition{{PLabel: "data", Size: 100, FileSystem: "ext4"}}, l, &consoletests.TestConsole{}); err != nil {
 		t.Fatalf("AddPartitions() error = %v", err)
 	}
