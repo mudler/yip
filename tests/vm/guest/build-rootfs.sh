@@ -27,4 +27,4 @@ rm -rf "$cache/rootfs"
 ./sbin/apk.static --usermode --no-scripts --no-cache --allow-untrusted --arch x86_64 \
   -X "$mirror/main" -X "$mirror/community" \
   --root "$cache/rootfs" --initdb add \
-  busybox-static multipath-tools e2fsprogs e2fsprogs-extra blkid util-linux-misc kmod linux-virt
+  busybox-static multipath-tools e2fsprogs e2fsprogs-extra blkid util-linux-misc cryptsetup kmod linux-virt

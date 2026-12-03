@@ -7,6 +7,8 @@
 #   yip_scenario=multipath  the host attached one image twice, multipathd merges
 #                           the two paths into one device-mapper disk
 #   yip_scenario=plain      the host attached a SCSI, an NVMe and a virtio disk
+#   yip_scenario=luks       like plain, but the filesystem is inside a LUKS volume
+#   yip_scenario=luks-dm    like loop, but the filesystem is inside a LUKS volume
 #
 # Each check prints "VM-RESULT PASS <step>" or "VM-RESULT FAIL <step>" on the
 # console, the host test reads those lines.
@@ -32,7 +34,7 @@ for arg in $(cat /proc/cmdline); do
 done
 
 # Modules the guest kernel ships as modules. Missing ones are built in.
-modprobe -a loop dm_mod virtio_scsi sd_mod dm_multipath dm_round_robin 2>/dev/null
+modprobe -a loop dm_mod dm_crypt virtio_scsi sd_mod dm_multipath dm_round_robin 2>/dev/null
 
 # udev makes the /dev/disk/by-* links and the dm-uuid links yip is given.
 mkdir -p /run/udev
@@ -41,7 +43,7 @@ udevadm trigger --action=add
 udevadm settle
 
 case "$scenario" in
-loop)
+loop|luks-dm)
   truncate -s 512M /disk.img
   loop=$(losetup -f)
   losetup "$loop" /disk.img
@@ -50,7 +52,7 @@ loop)
   udevadm settle
   mapname=mp
   ;;
-plain)
+plain|luks)
   modprobe -a nvme virtio_blk 2>/dev/null
   udevadm settle
   ;;
@@ -78,7 +80,7 @@ CONF
   ;;
 esac
 
-if [ "$scenario" != plain ]; then
+if [ "$scenario" != plain ] && [ "$scenario" != luks ]; then
   diskdm=$(dmsetup info -c --noheadings -o blkdevname "$mapname")
   diskuuid=$(cat "/sys/class/block/$diskdm/dm/uuid" 2>/dev/null)
   echo "dm disk: /dev/mapper/$mapname is $diskdm, uuid $diskuuid"
@@ -169,6 +171,76 @@ data_device() {
 
 # Plain disks have kernel partitions, the label link points at them.
 label_device() { readlink -f "/dev/disk/by-label/$label"; }
+
+# luks_test <step suffix> <disk path> <function printing the partition device>
+# Puts the persistent filesystem inside a LUKS volume on a new partition. yip
+# must leave it alone: it cannot grow a filesystem it cannot reach through the
+# partition, and it must not fail the boot.
+luks_test() {
+  suffix=$1; path=$2; datadev=$3
+
+  cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $path
+          init_disk: true
+        add_partitions:
+          - fsLabel: RAWDATA
+            pLabel: persistent
+            filesystem: ext4
+            size: 100
+YAML
+  cat >/tmp/expand.yaml <<'YAML'
+stages:
+  default:
+    - name: grow the persistent partition
+      layout:
+        device:
+          label: COS_PERSISTENT
+        expand_partition:
+          size: 200
+YAML
+
+  yip -s default /tmp/add.yaml || { fail luks_setup$suffix; return; }
+  udevadm settle
+  label=RAWDATA
+  dev=$($datadev) || { fail luks_setup$suffix; return; }
+  printf secret >/tmp/key
+  cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+    --key-file /tmp/key "$dev" &&
+    cryptsetup open --key-file /tmp/key "$dev" crypt$suffix &&
+    mkfs.ext4 -q -L COS_PERSISTENT /dev/mapper/crypt$suffix || { fail luks_setup$suffix; return; }
+  udevadm trigger --action=change
+  udevadm settle
+  ls -l /dev/disk/by-label
+  before=$(blockdev --getsize64 "$dev")
+
+  if yip -s default /tmp/expand.yaml; then
+    pass luks_skipped$suffix
+  else
+    fail luks_skipped$suffix
+  fi
+  after=$(blockdev --getsize64 "$dev")
+  if [ "$before" = "$after" ]; then
+    pass luks_untouched$suffix
+  else
+    fail luks_untouched$suffix
+  fi
+}
+
+if [ "$scenario" = luks ]; then
+  by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
+  luks_test _virtio "$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRT0001)")" label_device
+  finish
+fi
+
+if [ "$scenario" = luks-dm ]; then
+  luks_test _dm "/dev/disk/by-id/dm-uuid-$diskuuid" data_device
+  finish
+fi
 
 if [ "$scenario" = plain ]; then
   # The three kinds of disk the kernel names differently: sdX, nvme0n1 (its

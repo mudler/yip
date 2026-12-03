@@ -98,6 +98,38 @@ func TestLayoutOnPlainDisks(t *testing.T) {
 	}
 }
 
+// TestLayoutLeavesAnEncryptedPersistentPartitionAlone puts the persistent
+// filesystem inside a LUKS volume. The stage that grows the partition finds the
+// label on the opened mapping and must skip it without failing the boot, on a
+// plain disk and on a device-mapper disk whose partition comes from kpartx.
+func TestLayoutLeavesAnEncryptedPersistentPartitionAlone(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "virtio.img")
+	f, err := os.Create(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(512 << 20); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	t.Run("plain disk", func(t *testing.T) {
+		log := bootGuest(t, "luks", []string{
+			"-drive", "if=none,id=virt0,format=raw,file=" + image,
+			"-device", "virtio-blk-pci,drive=virt0,serial=YIPVIRT0001",
+		})
+		for _, step := range []string{"luks_skipped_virtio", "luks_untouched_virtio"} {
+			expectPass(t, log, step)
+		}
+	})
+	t.Run("device-mapper disk", func(t *testing.T) {
+		log := bootGuest(t, "luks-dm", nil)
+		for _, step := range []string{"luks_skipped_dm", "luks_untouched_dm"} {
+			expectPass(t, log, step)
+		}
+	})
+}
+
 func expectPass(t *testing.T, log, step string) {
 	t.Helper()
 	if !strings.Contains(log, "VM-RESULT PASS "+step) {
