@@ -234,7 +234,7 @@ func Layout(l logger.Interface, s schema.Stage, fs vfs.FS, console Console) erro
 			LogicalSectorSize:  int(d.LogicalBlocksize),
 			PhysicalSectorSize: int(d.PhysicalBlocksize),
 		}
-		err = d.Partition(table)
+		err = partitionDisk(d, table, sysfsBlock.isDeviceMapper(s.Layout.Device.Path))
 		if err != nil {
 			l.Debugf("Disk initialization failed during partitioning: %s", err)
 			_ = d.Close()
@@ -876,7 +876,7 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	}
 	// We have to set Size to 0 so the GPT library recalculates it
 	part.Size = 0
-	err = d.Partition(gptTable)
+	err = partitionDisk(d, gptTable, sysfsBlock.isDeviceMapper(dev.Device))
 	if err != nil {
 		_ = d.Close()
 		return err
@@ -1067,6 +1067,17 @@ func GetParts(d *disk.Disk) []Partition {
 		})
 	}
 	return parts
+}
+
+// partitionDisk writes the table to the disk. The kernel does not scan a
+// device-mapper disk for partitions, so asking it to re-read the table fails
+// there. The table is already written at that point and kpartx makes the
+// partition devices from it, so the failure is ignored for those disks.
+func partitionDisk(d *disk.Disk, table partition.Table, deviceMapper bool) error {
+	if deviceMapper {
+		return writePartitionTable(d, table)
+	}
+	return d.Partition(table)
 }
 
 // writePartitionTable writes the given partition table to the disk and updates the disk's Table field.

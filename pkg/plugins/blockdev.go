@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // blockSysfsDir is where the kernel lists block devices and their partitions.
@@ -59,9 +62,31 @@ func (s blockSysfs) partitionDevice(disk string, number int) (string, error) {
 	return node, err
 }
 
+// name returns the name sysfs uses for dev. For a device node it is found by
+// device number, so it does not matter whether dev is the node itself,
+// /dev/dm-N or a link such as /dev/mapper/<name> or /dev/disk/by-id/<id>. A path
+// that is not a device node, such as a fake in a test, is looked up by the
+// name it points to.
+func (s blockSysfs) name(dev string) string {
+	if fi, err := os.Stat(dev); err == nil && fi.Mode()&os.ModeDevice != 0 {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			rdev := uint64(st.Rdev)
+			byNumber := filepath.Join(s.dir, "..", "..", "dev", "block",
+				fmt.Sprintf("%d:%d", unix.Major(rdev), unix.Minor(rdev)))
+			if real, err := filepath.EvalSymlinks(byNumber); err == nil {
+				return filepath.Base(real)
+			}
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(dev); err == nil {
+		dev = resolved
+	}
+	return filepath.Base(dev)
+}
+
 // isDeviceMapper reports whether dev is a device-mapper device.
 func (s blockSysfs) isDeviceMapper(dev string) bool {
-	_, err := os.Stat(filepath.Join(s.dir, filepath.Base(dev), "dm"))
+	_, err := os.Stat(filepath.Join(s.dir, s.name(dev), "dm"))
 	return err == nil
 }
 
@@ -79,7 +104,7 @@ func (s blockSysfs) isDeviceMapper(dev string) bool {
 // purpose: it is global, so two disks with a partition of the same name make
 // it point to either of them.
 func (s blockSysfs) lookupPartition(disk string, number int) (string, error) {
-	name := filepath.Base(disk)
+	name := s.name(disk)
 	diskDir := filepath.Join(s.dir, name)
 	if _, err := os.Stat(diskDir); err != nil {
 		return "", fmt.Errorf("%s: %w", disk, ErrNotBlockDevice)
@@ -160,7 +185,7 @@ func (s blockSysfs) backingDevice(dev string) (backing string, isMapper bool, er
 			return current, isMapper, nil
 		}
 		isMapper = true
-		slaves, err := os.ReadDir(filepath.Join(s.dir, filepath.Base(current), "slaves"))
+		slaves, err := os.ReadDir(filepath.Join(s.dir, s.name(current), "slaves"))
 		if err != nil {
 			return "", true, fmt.Errorf("list devices under %s: %w", current, err)
 		}

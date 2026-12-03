@@ -130,6 +130,26 @@ func TestIsDeviceMapper(t *testing.T) {
 	}
 }
 
+func TestIsDeviceMapperFollowsLinks(t *testing.T) {
+	f := newFakeSysfs(t)
+	f.dmDisk("dm-0", "mpath-3600a0")
+
+	// /dev/mapper/<name> is a link to /dev/dm-N, and sysfs only knows the dm-N name.
+	devDir := t.TempDir()
+	node := filepath.Join(devDir, "dm-0")
+	if err := os.WriteFile(node, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(devDir, "mp")
+	if err := os.Symlink(node, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if !f.sysfs().isDeviceMapper(link) {
+		t.Errorf("isDeviceMapper(%s) = false, want true for a link to a device-mapper disk", link)
+	}
+}
+
 func TestResolveDisk(t *testing.T) {
 	dir := t.TempDir()
 	disk := filepath.Join(dir, "sda")
