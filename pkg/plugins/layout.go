@@ -533,8 +533,12 @@ func (dev *Disk) AddPartitions(parts []schema.Partition, l logger.Interface, con
 		return err
 	}
 
+	// Device-mapper disks hold no kernel partitions, their partitions are
+	// separate dm devices that kpartx creates from the table.
+	isDM := IsDeviceMapperDiskIn(sysClassBlock, dev.Device)
+
 	// Only do this if the backend is a device
-	if devInfo.Mode()&os.ModeDevice != 0 {
+	if devInfo.Mode()&os.ModeDevice != 0 && !isDM {
 		err = kernelAddPartitions(l, d, partitionsToInform)
 		if err != nil {
 			l.Warnf("Could not inform kernel of new partitions via BLKPG ioctl: %s", err)
@@ -547,6 +551,12 @@ func (dev *Disk) AddPartitions(parts []schema.Partition, l logger.Interface, con
 	err = d.Close()
 	if err != nil {
 		return err
+	}
+
+	if isDM {
+		if out, err := console.Run("kpartx -a " + dev.Device); err != nil {
+			return fmt.Errorf("could not create the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
+		}
 	}
 
 	_, _ = console.Run("udevadm trigger && udevadm settle")
@@ -749,20 +759,17 @@ func partitionDevicePath(basedevice string, partNum int) string {
 	return fmt.Sprintf("%s%d", basedevice, partNum)
 }
 
+// sysClassBlock is the sysfs tree the partition devices are looked up in.
+var sysClassBlock = SysClassBlock
+
 // formatPartition formats the given partition using mkfs commands.
 // It expects the disk to be already partitioned.
 // It expects the disk to not be open by any other process.
 func formatPartition(part Partition, basedevice string, console Console) (string, error) {
-	// A /dev/disk/by-* link names the whole disk, so the partition device has
-	// to be built from the disk it points to.
-	if strings.Contains(basedevice, "/dev/disk/") && strings.Contains(basedevice, "/by-") {
-		resolved, err := filepath.EvalSymlinks(basedevice)
-		if err != nil {
-			return "", fmt.Errorf("could not resolve disk link %s: %w", basedevice, err)
-		}
-		basedevice = resolved
+	device, err := partitionDeviceIn(sysClassBlock, basedevice, part.PartNumber)
+	if err != nil {
+		return "", err
 	}
-	device := partitionDevicePath(basedevice, part.PartNumber)
 
 	mkfs := MkfsCall{part: part, customOpts: []string{}, dev: device}
 	return mkfs.Apply(console)
@@ -897,13 +904,11 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 
 	partNumber := len(gptTable.Partitions)
 
-	resolvedDevPath, err := filepath.EvalSymlinks(dev.Device)
+	device, err := partitionDeviceIn(sysClassBlock, dev.Device, partNumber)
 	if err != nil {
-		// If resolving symlinks fails, fall back to the original device path
-		resolvedDevPath = dev.Device
+		_ = d.Close()
+		return err
 	}
-
-	device := partitionDevicePath(resolvedDevPath, partNumber)
 	_ = d.Close()
 
 	return DefaultGrowFsToMax.GrowFSToMax(device, filesystem)
