@@ -41,7 +41,10 @@ func useFakeSysfs(t *testing.T, f *fakeSysfs) {
 	t.Helper()
 	prev := sysfsBlock
 	sysfsBlock = f.sysfs()
-	t.Cleanup(func() { sysfsBlock = prev })
+	prevTimeout := deviceNodeTimeout
+	// The devices of a fake sysfs have no node under /dev to wait for.
+	deviceNodeTimeout = 0
+	t.Cleanup(func() { sysfsBlock = prev; deviceNodeTimeout = prevTimeout })
 }
 
 // write creates a file below /sys/class/block, with its directories.

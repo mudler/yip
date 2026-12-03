@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -923,7 +924,9 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	}
 	_ = d.Close()
 
-	return DefaultGrowFsToMax.GrowFSToMax(device, filesystem)
+	return retryWhileMissing(deviceNodeTimeout, func() error {
+		return DefaultGrowFsToMax.GrowFSToMax(device, filesystem)
+	})
 }
 
 func (dev *Disk) MatchPartitionFSLabel(label string) bool {
@@ -1081,6 +1084,26 @@ func GetParts(d *disk.Disk) []Partition {
 
 // dropBufferCache discards the cached blocks of the disk (BLKFLSBUF). A disk
 // image file has no buffers of its own, so there is nothing to drop.
+// deviceNodeTimeout is how long to keep trying while a partition device is
+// missing after the kernel re-read the partition table.
+var deviceNodeTimeout = 10 * time.Second
+
+// retryWhileMissing runs fn again as long as it fails because a device does not
+// exist, until the timeout. The kernel removes and adds the partition devices
+// while it re-reads the partition table, which udev asks for when a program
+// closes a disk it wrote to, so a partition device can vanish for a moment
+// after udev settled.
+func retryWhileMissing(timeout time.Duration, fn func() error) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := fn()
+		if err == nil || !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func dropBufferCache(d *disk.Disk) error {
 	info, err := d.Backend.Stat()
 	if err != nil {
