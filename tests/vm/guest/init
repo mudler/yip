@@ -1,6 +1,7 @@
 #!/bin/busybox.static sh
 # Runs as PID 1 in the test guest. It builds a device-mapper disk on a loop
-# device, which is what multipath hands to yip, and runs two yip stages on it.
+# device, which is what multipath hands to yip, and runs two yip stages on it,
+# one addressing the disk by a udev link and one by the filesystem label.
 # Each check prints "VM-RESULT PASS <step>" or "VM-RESULT FAIL <step>" on the
 # console, the host test reads those lines.
 
@@ -22,11 +23,18 @@ finish() {
 modprobe loop
 modprobe dm_mod
 
+# udev makes the /dev/disk/by-* links and the dm-uuid links yip is given.
+mkdir -p /run/udev
+udevd --daemon
+udevadm trigger --action=add
+udevadm settle
+
 truncate -s 512M /disk.img
 loop=$(losetup -f)
 losetup "$loop" /disk.img
 sectors=$(blockdev --getsz "$loop")
 dmsetup create mp --uuid mpath-test0 --table "0 $sectors linear $loop 0"
+udevadm settle
 echo "dm disk: $(readlink -f /dev/mapper/mp), uuid $(cat /sys/class/block/dm-0/dm/uuid)"
 
 cat >/tmp/add.yaml <<'YAML'
@@ -35,7 +43,7 @@ stages:
     - name: add a partition to the device-mapper disk
       layout:
         device:
-          path: /dev/mapper/mp
+          path: /dev/disk/by-id/dm-uuid-mpath-test0
           init_disk: true
         add_partitions:
           - fsLabel: DATA
@@ -50,7 +58,7 @@ stages:
     - name: grow the last partition
       layout:
         device:
-          path: /dev/mapper/mp
+          label: DATA
         expand_partition:
           size: 200
 YAML
@@ -65,9 +73,8 @@ data_device() {
   return 1
 }
 
-if LOGLEVEL=debug yip -s default /tmp/add.yaml; then
+if yip -s default /tmp/add.yaml; then
   dev=$(data_device) || dev=
-  dumpe2fs -h "$dev" 2>&1 | head -5
   label=$(dumpe2fs -h "$dev" 2>&1 | awk -F': *' '/^Filesystem volume name/{print $2}')
   echo "partition $dev: filesystem label '$label'"
   if [ -n "$dev" ] && [ "$label" = DATA ]; then
