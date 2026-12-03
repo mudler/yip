@@ -173,6 +173,35 @@ func single(matches []string, notFound string) (string, error) {
 	}
 }
 
+// kpartxNumber returns the partition number of dev when it is a partition
+// device that kpartx made on a device-mapper disk. kpartx gives those devices
+// the dm uuid "part<N>-<uuid of the disk>".
+func (s blockSysfs) kpartxNumber(dev string) (int, bool) {
+	uuid, err := os.ReadFile(filepath.Join(s.dir, s.name(dev), "dm", "uuid"))
+	if err != nil {
+		return 0, false
+	}
+	rest, ok := strings.CutPrefix(strings.TrimSpace(string(uuid)), "part")
+	if !ok {
+		return 0, false
+	}
+	digits, _, ok := strings.Cut(rest, "-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	return n, err == nil
+}
+
+// partitionNumber returns the number of the partition device dev has on its
+// disk. A kpartx partition is named dm-N, so its number is not in its name.
+func (s blockSysfs) partitionNumber(dev string) (int, error) {
+	if n, ok := s.kpartxNumber(dev); ok {
+		return n, nil
+	}
+	return PartitionNumberFromDevice(dev)
+}
+
 // backingDevice follows a device-mapper device down to the block device it
 // sits on, through <dev>/slaves. An opened LUKS volume /dev/dm-0 on /dev/sda5
 // resolves to /dev/sda5. Stacked mappings (LUKS on LVM) are followed all the
@@ -182,6 +211,11 @@ func (s blockSysfs) backingDevice(dev string) (backing string, isMapper bool, er
 	current := dev
 	for depth := 0; depth < maxMapperDepth; depth++ {
 		if !s.isDeviceMapper(current) {
+			return current, isMapper, nil
+		}
+		// A partition that kpartx made on a device-mapper disk is a
+		// partition, not a layer on top of one.
+		if _, ok := s.kpartxNumber(current); ok {
 			return current, isMapper, nil
 		}
 		isMapper = true
@@ -204,6 +238,18 @@ func (s blockSysfs) parentDisk(dev string) (string, error) {
 	if !strings.HasPrefix(dev, "/dev/") {
 		// Assume its an image file, return as is
 		return dev, ItsImageFileError{}
+	}
+
+	// A partition that kpartx made sits on the device-mapper disk it was made from.
+	if _, ok := s.kpartxNumber(dev); ok {
+		slaves, err := os.ReadDir(filepath.Join(s.dir, s.name(dev), "slaves"))
+		if err != nil {
+			return "", fmt.Errorf("list devices under %s: %w", dev, err)
+		}
+		if len(slaves) != 1 {
+			return "", fmt.Errorf("%s is on %d devices, expected exactly one", dev, len(slaves))
+		}
+		return filepath.Join("/dev", slaves[0].Name()), nil
 	}
 
 	// Get the base name of the device

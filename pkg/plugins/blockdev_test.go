@@ -213,3 +213,68 @@ func TestPartitionDeviceOfAnImageFileIsDerivedFromItsName(t *testing.T) {
 		t.Errorf("PartitionDevice(missing) error = %v, want os.ErrNotExist", err)
 	}
 }
+
+// kpartxDisk builds a device-mapper disk dm-0 over a loop device, with the
+// partitions kpartx made for it: dm-7 is partition 3, which sits on dm-0.
+func kpartxDisk(t *testing.T) *fakeSysfs {
+	t.Helper()
+	f := newFakeSysfs(t)
+	f.plainDisk("loop0")
+	f.mapper("dm-0", "loop0")
+	f.write("dm-0/dm/uuid", "mpath-x\n")
+	f.dmPartition("dm-0", "dm-7", "mpath-x", 3)
+	return f
+}
+
+func TestBackingDeviceStopsAtAKpartxPartition(t *testing.T) {
+	f := kpartxDisk(t)
+
+	got, isMapper, err := f.sysfs().backingDevice("/dev/dm-7")
+	if err != nil {
+		t.Fatalf("backingDevice() error = %v", err)
+	}
+	if got != "/dev/dm-7" || isMapper {
+		t.Errorf("backingDevice() = %s, mapper %v, want /dev/dm-7, false: a kpartx partition is a partition, not a layer to follow down", got, isMapper)
+	}
+}
+
+func TestBackingDeviceOfAMappingOnAKpartxPartition(t *testing.T) {
+	f := kpartxDisk(t)
+	f.mapper("dm-8", "dm-7") // a LUKS volume opened on the partition
+
+	got, isMapper, err := f.sysfs().backingDevice("/dev/dm-8")
+	if err != nil {
+		t.Fatalf("backingDevice() error = %v", err)
+	}
+	if got != "/dev/dm-7" || !isMapper {
+		t.Errorf("backingDevice() = %s, mapper %v, want /dev/dm-7, true", got, isMapper)
+	}
+}
+
+func TestParentDiskOfAKpartxPartitionIsTheDeviceMapperDisk(t *testing.T) {
+	f := kpartxDisk(t)
+
+	got, err := f.sysfs().parentDisk("/dev/dm-7")
+	if err != nil {
+		t.Fatalf("parentDisk() error = %v", err)
+	}
+	if got != "/dev/dm-0" {
+		t.Errorf("parentDisk() = %s, want /dev/dm-0", got)
+	}
+}
+
+func TestPartitionNumberOfAKpartxPartitionComesFromTheDmUUID(t *testing.T) {
+	f := kpartxDisk(t)
+
+	n, err := f.sysfs().partitionNumber("/dev/dm-7")
+	if err != nil {
+		t.Fatalf("partitionNumber() error = %v", err)
+	}
+	if n != 3 {
+		t.Errorf("partitionNumber() = %d, want 3, not the 7 of the device name", n)
+	}
+	n, err = f.sysfs().partitionNumber("/dev/sda4")
+	if err != nil || n != 4 {
+		t.Errorf("partitionNumber(/dev/sda4) = %d, %v, want 4", n, err)
+	}
+}

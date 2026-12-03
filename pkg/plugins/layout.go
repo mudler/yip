@@ -703,7 +703,7 @@ func labelIsOnLastPartition(dev Disk, label string, fs vfs.FS) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	partNumber, err := PartitionNumberFromDevice(partDev)
+	partNumber, err := sysfsBlock.partitionNumber(partDev)
 	if err != nil {
 		return false, err
 	}
