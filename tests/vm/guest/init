@@ -1,0 +1,96 @@
+#!/bin/busybox.static sh
+# Runs as PID 1 in the test guest. It builds a device-mapper disk on a loop
+# device, which is what multipath hands to yip, and runs two yip stages on it.
+# Each check prints "VM-RESULT PASS <step>" or "VM-RESULT FAIL <step>" on the
+# console, the host test reads those lines.
+
+/bin/busybox.static --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+
+pass() { echo "VM-RESULT PASS $1"; }
+fail() { echo "VM-RESULT FAIL $1"; }
+
+finish() {
+  echo "VM-DONE"
+  poweroff -f
+}
+
+modprobe loop
+modprobe dm_mod
+
+truncate -s 512M /disk.img
+loop=$(losetup -f)
+losetup "$loop" /disk.img
+sectors=$(blockdev --getsz "$loop")
+dmsetup create mp --uuid mpath-test0 --table "0 $sectors linear $loop 0"
+echo "dm disk: $(readlink -f /dev/mapper/mp), uuid $(cat /sys/class/block/dm-0/dm/uuid)"
+
+cat >/tmp/add.yaml <<'YAML'
+stages:
+  default:
+    - name: add a partition to the device-mapper disk
+      layout:
+        device:
+          path: /dev/mapper/mp
+          init_disk: true
+        add_partitions:
+          - fsLabel: DATA
+            pLabel: data
+            filesystem: ext4
+            size: 100
+YAML
+
+cat >/tmp/expand.yaml <<'YAML'
+stages:
+  default:
+    - name: grow the last partition
+      layout:
+        device:
+          path: /dev/mapper/mp
+        expand_partition:
+          size: 200
+YAML
+
+# The partition devices kpartx makes are dm devices, found through the holders
+# of the disk like yip does.
+data_device() {
+  for h in /sys/class/block/dm-0/holders/*; do
+    [ -e "$h" ] || continue
+    case "$(cat "$h/dm/uuid")" in part1-*) echo "/dev/$(basename "$h")"; return 0 ;; esac
+  done
+  return 1
+}
+
+if LOGLEVEL=debug yip -s default /tmp/add.yaml; then
+  dev=$(data_device) || dev=
+  dumpe2fs -h "$dev" 2>&1 | head -5
+  label=$(dumpe2fs -h "$dev" 2>&1 | awk -F': *' '/^Filesystem volume name/{print $2}')
+  echo "partition $dev: filesystem label '$label'"
+  if [ -n "$dev" ] && [ "$label" = DATA ]; then
+    pass add_partitions
+  else
+    fail add_partitions
+  fi
+else
+  fail add_partitions
+fi
+
+if yip -s default /tmp/expand.yaml; then
+  dev=$(data_device) || dev=
+  bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+  fsbytes=$(dumpe2fs -h "$dev" 2>&1 | awk -F: '/^Block count/{c=$2} /^Block size/{s=$2} END{print c*s}')
+  echo "partition $dev: $bytes bytes, filesystem $fsbytes bytes"
+  if [ "$bytes" -ge $((190 * 1024 * 1024)) ] && [ "$fsbytes" -ge $((180 * 1024 * 1024)) ]; then
+    pass expand_partition
+  else
+    fail expand_partition
+  fi
+else
+  fail expand_partition
+fi
+
+finish
