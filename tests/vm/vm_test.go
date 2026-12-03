@@ -191,6 +191,59 @@ func TestLayoutWithOtherFilesystems(t *testing.T) {
 	}
 }
 
+// TestLayoutAfterARebootFindsThePartitionAgain creates the partition in one
+// boot of the guest and grows it in a second boot with the same disks. In the
+// second boot nothing runs kpartx: the partition devices have to come back from
+// the disk (on multipath, from multipathd and udev) and the label has to
+// resolve to them.
+func TestLayoutAfterARebootFindsThePartitionAgain(t *testing.T) {
+	newImage := func(t *testing.T) string {
+		image := filepath.Join(t.TempDir(), "disk.img")
+		f, err := os.Create(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(512 << 20); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		return image
+	}
+
+	t.Run("multipath disk", func(t *testing.T) {
+		image := newImage(t)
+		args := []string{}
+		for i := 0; i < 2; i++ {
+			args = append(args,
+				"-drive", fmt.Sprintf("if=none,id=path%d,file=%s,format=raw,file.locking=off", i, image),
+				"-device", fmt.Sprintf("virtio-scsi-pci,id=ctl%d", i),
+				"-device", fmt.Sprintf("scsi-hd,bus=ctl%d.0,drive=path%d,serial=YIPMPATH0001,wwn=0x5000c50015ea71ac,share-rw=on", i, i),
+			)
+		}
+		first := bootGuest(t, "multipath yip_phase=1", args)
+		for _, step := range []string{"multipath_map", "add_partitions"} {
+			expectPass(t, first, step)
+		}
+		second := bootGuest(t, "multipath yip_phase=2", args)
+		for _, step := range []string{"multipath_map", "partition_after_reboot", "expand_partition"} {
+			expectPass(t, second, step)
+		}
+	})
+	t.Run("plain disk", func(t *testing.T) {
+		image := newImage(t)
+		args := []string{
+			"-drive", "if=none,id=virt0,format=raw,file=" + image,
+			"-device", "virtio-blk-pci,drive=virt0,serial=YIPVIRT0001",
+		}
+		first := bootGuest(t, "plain yip_phase=1", args)
+		expectPass(t, first, "add_partitions_virtio")
+		second := bootGuest(t, "plain yip_phase=2", args)
+		for _, step := range []string{"partition_after_reboot_virtio", "expand_partition_virtio"} {
+			expectPass(t, second, step)
+		}
+	})
+}
+
 func expectPass(t *testing.T, log, step string) {
 	t.Helper()
 	if !strings.Contains(log, "VM-RESULT PASS "+step) {

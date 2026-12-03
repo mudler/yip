@@ -9,6 +9,9 @@
 #   yip_scenario=plain      the host attached a SCSI, an NVMe and a virtio disk
 #   yip_fs=<fs>            filesystem of the partition in the loop, multipath and plain
 #                           scenarios (default ext4)
+#   yip_phase=1|2          with the multipath and plain scenarios: 1 only adds the
+#                           partition, 2 only grows it. The host boots the guest
+#                           twice with the same disks, so 2 runs after a reboot.
 #   yip_scenario=twodisks   two virtio disks that each get a partition with the same name
 #   yip_scenario=luks       like plain, but the filesystem is inside a LUKS volume
 #   yip_scenario=luks-dm    like loop, but the filesystem is inside a LUKS volume
@@ -33,10 +36,12 @@ finish() {
 
 scenario=loop
 fstype=ext4
+phase=
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     yip_scenario=*) scenario=${arg#yip_scenario=} ;;
     yip_fs=*) fstype=${arg#yip_fs=} ;;
+    yip_phase=*) phase=${arg#yip_phase=} ;;
   esac
 done
 
@@ -154,34 +159,49 @@ stages:
           size: $grow_mb
 YAML
 
-  if yip -s default /tmp/add.yaml; then
-    udevadm settle
-    dev=$($datadev) || dev=
-    fslabel=$(fs_label "$dev")
-    echo "partition $dev: filesystem label '$fslabel'"
-    if [ -n "$dev" ] && [ "$fslabel" = "$label" ]; then
-      pass add_partitions$suffix
+  if [ "$phase" != 2 ]; then
+    if yip -s default /tmp/add.yaml; then
+      udevadm settle
+      dev=$($datadev) || dev=
+      fslabel=$(fs_label "$dev")
+      echo "partition $dev: filesystem label '$fslabel'"
+      if [ -n "$dev" ] && [ "$fslabel" = "$label" ]; then
+        pass add_partitions$suffix
+      else
+        fail add_partitions$suffix
+      fi
     else
       fail add_partitions$suffix
     fi
-  else
-    fail add_partitions$suffix
   fi
 
-  if yip -s default /tmp/expand.yaml; then
-    udevadm settle
-    dev=$($datadev) || dev=
-    bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
-    fsbytes=$(fs_bytes "$dev")
-    echo "partition $dev: $bytes bytes, filesystem $fsbytes bytes"
-    if [ "$bytes" -ge $(((grow_mb - 10) * 1024 * 1024)) ] && [ "$fsbytes" -ge $((grow_mb * 80 / 100 * 1024 * 1024)) ]; then
-      pass expand_partition$suffix
+  if [ "$phase" != 1 ]; then
+    if [ "$phase" = 2 ]; then
+      # After a reboot nobody ran kpartx, the partition has to be there again.
+      for i in $(seq 1 30); do $datadev >/dev/null 2>&1 && break; sleep 1; done
+      udevadm settle
+      if dev=$($datadev) && [ -n "$dev" ]; then
+        echo "partition after the reboot: $dev"
+        pass partition_after_reboot$suffix
+      else
+        fail partition_after_reboot$suffix
+      fi
+    fi
+    if yip -s default /tmp/expand.yaml; then
+      udevadm settle
+      dev=$($datadev) || dev=
+      bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+      fsbytes=$(fs_bytes "$dev")
+      echo "partition $dev: $bytes bytes, filesystem $fsbytes bytes"
+      if [ "$bytes" -ge $(((grow_mb - 10) * 1024 * 1024)) ] && [ "$fsbytes" -ge $((grow_mb * 80 / 100 * 1024 * 1024)) ]; then
+        pass expand_partition$suffix
+      else
+        fail expand_partition$suffix
+      fi
     else
+      echo "devices after the failed stage:"; cat /proc/partitions; ls -l /dev/vd* /dev/sd* /dev/nvme* 2>&1
       fail expand_partition$suffix
     fi
-  else
-    echo "devices after the failed stage:"; cat /proc/partitions; ls -l /dev/vd* /dev/sd* /dev/nvme* 2>&1
-    fail expand_partition$suffix
   fi
 }
 
