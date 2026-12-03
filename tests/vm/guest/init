@@ -1,12 +1,12 @@
 #!/bin/busybox.static sh
-# Runs as PID 1 in the test guest. It builds a device-mapper disk, which is
-# what multipath hands to yip, and runs two yip stages on it, one addressing the
-# disk by a udev link and one by the filesystem label. The kernel command line
-# selects how the disk is made:
+# Runs as PID 1 in the test guest. It runs two yip stages on a disk, one
+# addressing the disk by a udev link and one by the filesystem label. The kernel
+# command line selects the disk:
 #
 #   yip_scenario=loop       dmsetup maps a loop device (the default)
 #   yip_scenario=multipath  the host attached one image twice, multipathd merges
-#                           the two paths into one disk
+#                           the two paths into one device-mapper disk
+#   yip_scenario=plain      the host attached a SCSI, an NVMe and a virtio disk
 #
 # Each check prints "VM-RESULT PASS <step>" or "VM-RESULT FAIL <step>" on the
 # console, the host test reads those lines.
@@ -50,6 +50,10 @@ loop)
   udevadm settle
   mapname=mp
   ;;
+plain)
+  modprobe -a nvme virtio_blk 2>/dev/null
+  udevadm settle
+  ;;
 multipath)
   mkdir -p /etc /run/multipath /var/lib/multipath
   cat >/etc/multipath.conf <<'CONF'
@@ -74,10 +78,11 @@ CONF
   ;;
 esac
 
-disk=/dev/mapper/$mapname
-diskdm=$(dmsetup info -c --noheadings -o blkdevname "$mapname")
-diskuuid=$(cat "/sys/class/block/$diskdm/dm/uuid" 2>/dev/null)
-echo "dm disk: $disk is $diskdm, uuid $diskuuid"
+if [ "$scenario" != plain ]; then
+  diskdm=$(dmsetup info -c --noheadings -o blkdevname "$mapname")
+  diskuuid=$(cat "/sys/class/block/$diskdm/dm/uuid" 2>/dev/null)
+  echo "dm disk: /dev/mapper/$mapname is $diskdm, uuid $diskuuid"
+fi
 
 if [ "$scenario" = multipath ]; then
   paths=$(ls "/sys/class/block/$diskdm/slaves" 2>/dev/null | wc -l)
@@ -89,31 +94,68 @@ if [ "$scenario" = multipath ]; then
   fi
 fi
 
-cat >/tmp/add.yaml <<YAML
+# layout_test <step suffix> <disk path> <label> <function printing the data partition device>
+# Adds a partition labelled <label> to the disk, then grows the last partition
+# of the disk that carries <label>.
+layout_test() {
+  suffix=$1; path=$2; label=$3; datadev=$4
+
+  cat >/tmp/add.yaml <<YAML
 stages:
   default:
-    - name: add a partition to the device-mapper disk
+    - name: add a partition
       layout:
         device:
-          path: /dev/disk/by-id/dm-uuid-$diskuuid
+          path: $path
           init_disk: true
         add_partitions:
-          - fsLabel: DATA
+          - fsLabel: $label
             pLabel: data
             filesystem: ext4
             size: 100
 YAML
 
-cat >/tmp/expand.yaml <<'YAML'
+  cat >/tmp/expand.yaml <<YAML
 stages:
   default:
     - name: grow the last partition
       layout:
         device:
-          label: DATA
+          label: $label
         expand_partition:
           size: 200
 YAML
+
+  if yip -s default /tmp/add.yaml; then
+    udevadm settle
+    dev=$($datadev) || dev=
+    fslabel=$(dumpe2fs -h "$dev" 2>&1 | awk -F': *' '/^Filesystem volume name/{print $2}')
+    echo "partition $dev: filesystem label '$fslabel'"
+    if [ -n "$dev" ] && [ "$fslabel" = "$label" ]; then
+      pass add_partitions$suffix
+    else
+      fail add_partitions$suffix
+    fi
+  else
+    fail add_partitions$suffix
+  fi
+
+  if yip -s default /tmp/expand.yaml; then
+    udevadm settle
+    dev=$($datadev) || dev=
+    bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+    fsbytes=$(dumpe2fs -h "$dev" 2>&1 | awk -F: '/^Block count/{c=$2} /^Block size/{s=$2} END{print c*s}')
+    echo "partition $dev: $bytes bytes, filesystem $fsbytes bytes"
+    if [ "$bytes" -ge $((190 * 1024 * 1024)) ] && [ "$fsbytes" -ge $((180 * 1024 * 1024)) ]; then
+      pass expand_partition$suffix
+    else
+      fail expand_partition$suffix
+    fi
+  else
+    echo "devices after the failed stage:"; cat /proc/partitions; ls -l /dev/vd* /dev/sd* /dev/nvme* 2>&1
+    fail expand_partition$suffix
+  fi
+}
 
 # The partition devices kpartx makes are dm devices, found through the holders
 # of the disk like yip does.
@@ -125,31 +167,19 @@ data_device() {
   return 1
 }
 
-if yip -s default /tmp/add.yaml; then
-  dev=$(data_device) || dev=
-  label=$(dumpe2fs -h "$dev" 2>&1 | awk -F': *' '/^Filesystem volume name/{print $2}')
-  echo "partition $dev: filesystem label '$label'"
-  if [ -n "$dev" ] && [ "$label" = DATA ]; then
-    pass add_partitions
-  else
-    fail add_partitions
-  fi
-else
-  fail add_partitions
+# Plain disks have kernel partitions, the label link points at them.
+label_device() { readlink -f "/dev/disk/by-label/$label"; }
+
+if [ "$scenario" = plain ]; then
+  # The three kinds of disk the kernel names differently: sdX, nvme0n1 (its
+  # partitions have a "p" before the number) and vdX.
+  by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
+  label=SCSIDATA; layout_test _scsi "/dev/disk/by-id/$(by_id YIPSCSI0001)" SCSIDATA label_device
+  label=NVMEDATA; layout_test _nvme "/dev/disk/by-id/$(by_id YIPNVME0001)" NVMEDATA label_device
+  label=VIRTDATA; layout_test _virtio "$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRT0001)")" VIRTDATA label_device
+  finish
 fi
 
-if yip -s default /tmp/expand.yaml; then
-  dev=$(data_device) || dev=
-  bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
-  fsbytes=$(dumpe2fs -h "$dev" 2>&1 | awk -F: '/^Block count/{c=$2} /^Block size/{s=$2} END{print c*s}')
-  echo "partition $dev: $bytes bytes, filesystem $fsbytes bytes"
-  if [ "$bytes" -ge $((190 * 1024 * 1024)) ] && [ "$fsbytes" -ge $((180 * 1024 * 1024)) ]; then
-    pass expand_partition
-  else
-    fail expand_partition
-  fi
-else
-  fail expand_partition
-fi
+layout_test "" "/dev/disk/by-id/dm-uuid-$diskuuid" DATA data_device
 
 finish

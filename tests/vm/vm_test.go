@@ -63,6 +63,41 @@ func TestLayoutOnAMultipathDisk(t *testing.T) {
 	}
 }
 
+// TestLayoutOnPlainDisks attaches a SCSI, an NVMe and a virtio disk. Their
+// partitions are named differently by the kernel (sda1, nvme0n1p1, vdb1), and
+// yip finds each one through sysfs.
+func TestLayoutOnPlainDisks(t *testing.T) {
+	dir := t.TempDir()
+	disk := func(name string) string {
+		image := filepath.Join(dir, name+".img")
+		f, err := os.Create(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(512 << 20); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		return image
+	}
+
+	args := []string{
+		"-drive", "if=none,id=scsi0,format=raw,file=" + disk("scsi"),
+		"-device", "virtio-scsi-pci,id=ctl0",
+		"-device", "scsi-hd,bus=ctl0.0,drive=scsi0,serial=YIPSCSI0001",
+		"-drive", "if=none,id=nvme0,format=raw,file=" + disk("nvme"),
+		"-device", "nvme,drive=nvme0,serial=YIPNVME0001",
+		"-drive", "if=none,id=virt0,format=raw,file=" + disk("virtio"),
+		"-device", "virtio-blk-pci,drive=virt0,serial=YIPVIRT0001",
+	}
+	log := bootGuest(t, "plain", args)
+	for _, kind := range []string{"scsi", "nvme", "virtio"} {
+		for _, step := range []string{"add_partitions_", "expand_partition_"} {
+			expectPass(t, log, step+kind)
+		}
+	}
+}
+
 func expectPass(t *testing.T, log, step string) {
 	t.Helper()
 	if !strings.Contains(log, "VM-RESULT PASS "+step) {
