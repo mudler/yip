@@ -158,6 +158,39 @@ func TestLayoutOnTwoDisksWithTheSamePartitionName(t *testing.T) {
 	}
 }
 
+// TestLayoutWithOtherFilesystems creates the partition with xfs and btrfs and
+// grows it, on a plain disk and on a device-mapper disk. Each filesystem is
+// grown by its own code.
+func TestLayoutWithOtherFilesystems(t *testing.T) {
+	for _, fs := range []string{"xfs", "btrfs"} {
+		t.Run(fs+" on a plain disk", func(t *testing.T) {
+			image := filepath.Join(t.TempDir(), "virtio.img")
+			f, err := os.Create(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Truncate(400 << 20); err != nil {
+				t.Fatal(err)
+			}
+			_ = f.Close()
+			log := bootGuest(t, "plain yip_fs="+fs, []string{
+				"-drive", "if=none,id=scsi0,format=raw,file=" + image,
+				"-device", "virtio-scsi-pci,id=ctl0",
+				"-device", "scsi-hd,bus=ctl0.0,drive=scsi0,serial=YIPSCSI0001",
+			})
+			for _, step := range []string{"add_partitions_scsi", "expand_partition_scsi"} {
+				expectPass(t, log, step)
+			}
+		})
+		t.Run(fs+" on a device-mapper disk", func(t *testing.T) {
+			log := bootGuest(t, "loop yip_fs="+fs, nil)
+			for _, step := range []string{"add_partitions", "expand_partition"} {
+				expectPass(t, log, step)
+			}
+		})
+	}
+}
+
 func expectPass(t *testing.T, log, step string) {
 	t.Helper()
 	if !strings.Contains(log, "VM-RESULT PASS "+step) {
