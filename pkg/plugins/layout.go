@@ -892,6 +892,15 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	// in use the re-read fails.
 	_ = d.ReReadPartitionTable()
 	syscall.Sync()
+	// The partition map of a device-mapper disk keeps its old size until
+	// kpartx updates it, and the filesystem cannot grow into space the map
+	// does not cover.
+	if IsDeviceMapperDiskIn(sysClassBlock, dev.Device) {
+		if out, err := console.Run("kpartx -u " + dev.Device); err != nil {
+			_ = d.Close()
+			return fmt.Errorf("could not update the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
+		}
+	}
 	_, _ = console.Run("udevadm trigger && udevadm settle")
 
 	// Now resize the underlying filesystem

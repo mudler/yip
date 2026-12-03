@@ -140,6 +140,27 @@ func TestPartitionDeviceFromErrors(t *testing.T) {
 			t.Errorf("PartitionDeviceFrom() = %q, want an error", got)
 		}
 	})
+	t.Run("two partitions with the same number on a plain disk is an error", func(t *testing.T) {
+		f := newFakeSysfs(t)
+		f.plainDisk("sda", "sda1")
+		f.write("sda/sda9/partition", "1\n")
+		got, err := PartitionDeviceFrom(f.root, "/dev/sda", 1)
+		if err == nil {
+			t.Errorf("PartitionDeviceFrom() = %q, want an ambiguity error", got)
+		}
+	})
+	t.Run("two partition maps with the same number on a dm disk is an error", func(t *testing.T) {
+		f := newFakeSysfs(t)
+		f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
+		f.write("dm-6/dm/uuid", "part1-mpath-3600a0\n")
+		if err := os.Symlink(filepath.Join("..", "..", "dm-6"), filepath.Join(f.root, "dm-0", "holders", "dm-6")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := PartitionDeviceFrom(f.root, "/dev/dm-0", 1)
+		if err == nil {
+			t.Errorf("PartitionDeviceFrom() = %q, want an ambiguity error", got)
+		}
+	})
 	t.Run("dm disk without the partition map is an error", func(t *testing.T) {
 		f := newFakeSysfs(t)
 		f.dmDisk("dm-0", "mpath-3600a0")

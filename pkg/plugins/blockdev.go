@@ -90,19 +90,21 @@ func PartitionDeviceFrom(sysClassBlock, disk string, number int) (string, error)
 }
 
 // kernelPartition finds the child of a disk directory whose partition file
-// holds number.
+// holds number. Two children with the same number are an error, so a wrong
+// device is never formatted.
 func kernelPartition(diskDir string, number int) (string, error) {
 	entries, err := os.ReadDir(diskDir)
 	if err != nil {
 		return "", err
 	}
+	var matches []string
 	for _, e := range entries {
 		n, ok := readSysInt(filepath.Join(diskDir, e.Name(), "partition"))
 		if ok && n == number {
-			return e.Name(), nil
+			matches = append(matches, e.Name())
 		}
 	}
-	return "", errors.New("not found")
+	return single(matches, "not found")
 }
 
 // dmPartition finds the device-mapper device holding number among the holders
@@ -113,16 +115,28 @@ func dmPartition(sysClassBlock, disk string, number int) (string, error) {
 		return "", err
 	}
 	prefix := fmt.Sprintf("part%d-", number)
+	var matches []string
 	for _, h := range holders {
 		uuid, err := os.ReadFile(filepath.Join(sysClassBlock, h.Name(), "dm", "uuid"))
 		if err != nil {
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(string(uuid)), prefix) {
-			return h.Name(), nil
+			matches = append(matches, h.Name())
 		}
 	}
-	return "", errors.New("not found, the partition maps may not have been created yet")
+	return single(matches, "not found, the partition maps may not have been created yet")
+}
+
+func single(matches []string, notFound string) (string, error) {
+	switch len(matches) {
+	case 0:
+		return "", errors.New(notFound)
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("ambiguous, found %s", strings.Join(matches, ", "))
+	}
 }
 
 func readSysInt(path string) (int, bool) {
