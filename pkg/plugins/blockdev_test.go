@@ -8,91 +8,38 @@ import (
 	"testing"
 )
 
-// fakeSysClassBlock builds a /sys/class/block look-alike in a temp dir.
-type fakeSysClassBlock struct {
-	t    *testing.T
-	root string
-}
-
-func newFakeSysClassBlock(t *testing.T) *fakeSysClassBlock {
-	t.Helper()
-	return &fakeSysClassBlock{t: t, root: t.TempDir()}
-}
-
-func (f *fakeSysClassBlock) write(rel, content string) {
-	f.t.Helper()
-	p := filepath.Join(f.root, rel)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-		f.t.Fatal(err)
-	}
-}
-
-func (f *fakeSysClassBlock) mkdir(rel string) {
-	f.t.Helper()
-	if err := os.MkdirAll(filepath.Join(f.root, rel), 0o755); err != nil {
-		f.t.Fatal(err)
-	}
-}
-
-// plainDisk adds a disk with the given partition names, numbered from 1.
-func (f *fakeSysClassBlock) plainDisk(disk string, parts ...string) {
-	f.t.Helper()
-	f.mkdir(disk)
-	for i, p := range parts {
-		f.write(filepath.Join(disk, p, "partition"), string(rune('1'+i))+"\n")
-	}
-}
-
-// dmDisk adds a device-mapper disk with the given dm partition devices, each
-// the holder of the disk and numbered from 1 through its dm uuid.
-func (f *fakeSysClassBlock) dmDisk(disk, diskUUID string, parts ...string) {
-	f.t.Helper()
-	f.write(filepath.Join(disk, "dm", "uuid"), diskUUID+"\n")
-	f.mkdir(filepath.Join(disk, "holders"))
-	for i, p := range parts {
-		n := string(rune('1' + i))
-		f.write(filepath.Join(p, "dm", "uuid"), "part"+n+"-"+diskUUID+"\n")
-		if err := os.Symlink(filepath.Join("..", "..", p), filepath.Join(f.root, disk, "holders", p)); err != nil {
-			f.t.Fatal(err)
-		}
-	}
-}
-
-func TestPartitionDeviceFrom(t *testing.T) {
+func TestLookupPartition(t *testing.T) {
 	tests := []struct {
 		name   string
-		setup  func(f *fakeSysClassBlock)
+		setup  func(f *fakeSysfs)
 		disk   string
 		number int
 		want   string
 	}{
 		{
 			name:   "plain disk without separator",
-			setup:  func(f *fakeSysClassBlock) { f.plainDisk("sda", "sda1", "sda2") },
+			setup:  func(f *fakeSysfs) { f.plainDisk("sda", "sda1", "sda2") },
 			disk:   "/dev/sda",
 			number: 2,
 			want:   "/dev/sda2",
 		},
 		{
 			name:   "nvme disk",
-			setup:  func(f *fakeSysClassBlock) { f.plainDisk("nvme0n1", "nvme0n1p1", "nvme0n1p2") },
+			setup:  func(f *fakeSysfs) { f.plainDisk("nvme0n1", "nvme0n1p1", "nvme0n1p2") },
 			disk:   "/dev/nvme0n1",
 			number: 1,
 			want:   "/dev/nvme0n1p1",
 		},
 		{
 			name:   "device-mapper disk resolves to the dm node of the partition",
-			setup:  func(f *fakeSysClassBlock) { f.dmDisk("dm-0", "mpath-3600a0", "dm-5", "dm-6") },
+			setup:  func(f *fakeSysfs) { f.dmDisk("dm-0", "mpath-3600a0", "dm-5", "dm-6") },
 			disk:   "/dev/dm-0",
 			number: 2,
 			want:   "/dev/dm-6",
 		},
 		{
 			name: "partition of another disk with the same number is ignored",
-			setup: func(f *fakeSysClassBlock) {
+			setup: func(f *fakeSysfs) {
 				f.plainDisk("sda", "sda1")
 				f.plainDisk("sdb", "sdb1")
 			},
@@ -103,85 +50,82 @@ func TestPartitionDeviceFrom(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newFakeSysClassBlock(t)
+			f := newFakeSysfs(t)
 			tt.setup(f)
-			got, err := PartitionDeviceFrom(f.root, tt.disk, tt.number)
+			got, err := f.sysfs().lookupPartition(tt.disk, tt.number)
 			if err != nil {
-				t.Fatalf("PartitionDeviceFrom() error = %v", err)
+				t.Fatalf("lookupPartition() error = %v", err)
 			}
 			if got != tt.want {
-				t.Errorf("PartitionDeviceFrom() = %q, want %q", got, tt.want)
+				t.Errorf("lookupPartition() = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestPartitionDeviceFromErrors(t *testing.T) {
+func TestLookupPartitionErrors(t *testing.T) {
 	t.Run("disk missing from sysfs reports ErrNotBlockDevice", func(t *testing.T) {
-		f := newFakeSysClassBlock(t)
-		_, err := PartitionDeviceFrom(f.root, "/tmp/disk.img", 1)
+		f := newFakeSysfs(t)
+		_, err := f.sysfs().lookupPartition("/tmp/disk.img", 1)
 		if !errors.Is(err, ErrNotBlockDevice) {
 			t.Errorf("error = %v, want ErrNotBlockDevice", err)
 		}
 	})
 	t.Run("missing partition number is an error", func(t *testing.T) {
-		f := newFakeSysClassBlock(t)
+		f := newFakeSysfs(t)
 		f.plainDisk("sda", "sda1")
-		_, err := PartitionDeviceFrom(f.root, "/dev/sda", 2)
+		_, err := f.sysfs().lookupPartition("/dev/sda", 2)
 		if err == nil || errors.Is(err, ErrNotBlockDevice) {
 			t.Errorf("error = %v, want a partition-not-found error", err)
 		}
 	})
 	t.Run("a partition of a sibling disk is never returned", func(t *testing.T) {
-		f := newFakeSysClassBlock(t)
+		f := newFakeSysfs(t)
 		f.plainDisk("sda")
 		f.plainDisk("sdb", "sdb1")
-		if got, err := PartitionDeviceFrom(f.root, "/dev/sda", 1); err == nil {
-			t.Errorf("PartitionDeviceFrom() = %q, want an error", got)
+		if got, err := f.sysfs().lookupPartition("/dev/sda", 1); err == nil {
+			t.Errorf("lookupPartition() = %q, want an error", got)
 		}
 	})
 	t.Run("two partitions with the same number on a plain disk is an error", func(t *testing.T) {
-		f := newFakeSysClassBlock(t)
+		f := newFakeSysfs(t)
 		f.plainDisk("sda", "sda1")
 		f.write("sda/sda9/partition", "1\n")
-		got, err := PartitionDeviceFrom(f.root, "/dev/sda", 1)
+		got, err := f.sysfs().lookupPartition("/dev/sda", 1)
 		if err == nil {
-			t.Errorf("PartitionDeviceFrom() = %q, want an ambiguity error", got)
+			t.Errorf("lookupPartition() = %q, want an ambiguity error", got)
 		}
 	})
 	t.Run("two partition maps with the same number on a dm disk is an error", func(t *testing.T) {
-		f := newFakeSysClassBlock(t)
+		f := newFakeSysfs(t)
 		f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
-		f.write("dm-6/dm/uuid", "part1-mpath-3600a0\n")
-		if err := os.Symlink(filepath.Join("..", "..", "dm-6"), filepath.Join(f.root, "dm-0", "holders", "dm-6")); err != nil {
-			t.Fatal(err)
-		}
-		got, err := PartitionDeviceFrom(f.root, "/dev/dm-0", 1)
+		f.dmPartition("dm-0", "dm-6", "mpath-3600a0", 1)
+		got, err := f.sysfs().lookupPartition("/dev/dm-0", 1)
 		if err == nil {
-			t.Errorf("PartitionDeviceFrom() = %q, want an ambiguity error", got)
+			t.Errorf("lookupPartition() = %q, want an ambiguity error", got)
 		}
 	})
 	t.Run("dm disk without the partition map is an error", func(t *testing.T) {
-		f := newFakeSysClassBlock(t)
+		f := newFakeSysfs(t)
 		f.dmDisk("dm-0", "mpath-3600a0")
-		_, err := PartitionDeviceFrom(f.root, "/dev/dm-0", 1)
+		_, err := f.sysfs().lookupPartition("/dev/dm-0", 1)
 		if err == nil || errors.Is(err, ErrNotBlockDevice) {
 			t.Errorf("error = %v, want a partition-not-found error", err)
 		}
 	})
 }
 
-func TestIsDeviceMapperDiskIn(t *testing.T) {
-	f := newFakeSysClassBlock(t)
+func TestIsDeviceMapper(t *testing.T) {
+	f := newFakeSysfs(t)
 	f.plainDisk("sda", "sda1")
 	f.dmDisk("dm-0", "mpath-3600a0")
-	if !IsDeviceMapperDiskIn(f.root, "/dev/dm-0") {
+	if !f.sysfs().isDeviceMapper("/dev/dm-0") {
 		t.Error("dm-0 should be a device-mapper disk")
 	}
-	if IsDeviceMapperDiskIn(f.root, "/dev/sda") {
+	if f.sysfs().isDeviceMapper("/dev/sda") {
 		t.Error("sda should not be a device-mapper disk")
 	}
-	if IsDeviceMapperDiskIn(f.root, "/tmp/disk.img") {
+	if f.sysfs().isDeviceMapper("/tmp/disk.img") {
 		t.Error("an image file should not be a device-mapper disk")
 	}
 }
@@ -223,6 +167,7 @@ func TestResolveDisk(t *testing.T) {
 // name with the partition number appended, which is what loop devices created
 // from it are named after.
 func TestPartitionDeviceOfAnImageFileIsDerivedFromItsName(t *testing.T) {
+	useFakeSysfs(t, newFakeSysfs(t))
 	dir := t.TempDir()
 	image := filepath.Join(dir, "test.img")
 	if err := os.WriteFile(image, nil, 0o644); err != nil {

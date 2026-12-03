@@ -1,70 +1,8 @@
 package plugins
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 )
-
-// fakeSysfs builds the parts of /sys that the block device helpers read, under
-// a temporary root. It lays out the same symlinks the kernel does: every
-// /sys/class/block/<name> points into /sys/devices, a partition lives in the
-// directory of its disk, and a device-mapper device has a dm/ directory and
-// one slaves/ entry per device it sits on.
-type fakeSysfs struct {
-	t    *testing.T
-	root string
-}
-
-func newFakeSysfs(t *testing.T) *fakeSysfs {
-	t.Helper()
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "sys/class/block"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return &fakeSysfs{t: t, root: root}
-}
-
-// link points /sys/class/block/<name> at the device directory devDir, given
-// relative to /sys/devices.
-func (f *fakeSysfs) link(name, devDir string) string {
-	f.t.Helper()
-	target := filepath.Join(f.root, "sys/devices", devDir)
-	if err := os.MkdirAll(target, 0o755); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := os.Symlink(target, filepath.Join(f.root, "sys/class/block", name)); err != nil {
-		f.t.Fatal(err)
-	}
-	return target
-}
-
-func (f *fakeSysfs) disk(name, parentDir string) {
-	f.link(name, filepath.Join(parentDir, "block", name))
-}
-
-func (f *fakeSysfs) partition(disk, name, parentDir string) {
-	f.link(name, filepath.Join(parentDir, "block", disk, name))
-}
-
-func (f *fakeSysfs) mapper(name string, slaves ...string) {
-	f.t.Helper()
-	dir := f.link(name, filepath.Join("virtual/block", name))
-	for _, sub := range []string{"dm", "slaves"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			f.t.Fatal(err)
-		}
-	}
-	for _, slave := range slaves {
-		target, err := filepath.EvalSymlinks(filepath.Join(f.root, "sys/class/block", slave))
-		if err != nil {
-			f.t.Fatal(err)
-		}
-		if err := os.Symlink(target, filepath.Join(dir, "slaves", slave)); err != nil {
-			f.t.Fatal(err)
-		}
-	}
-}
 
 func TestBackingDeviceAndParentDisk(t *testing.T) {
 	f := newFakeSysfs(t)
@@ -100,7 +38,7 @@ func TestBackingDeviceAndParentDisk(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			backing, isMapper, err := backingDevice(f.root, tt.dev)
+			backing, isMapper, err := f.sysfs().backingDevice(tt.dev)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("backingDevice(%s) = %s, want an error", tt.dev, backing)
@@ -113,7 +51,7 @@ func TestBackingDeviceAndParentDisk(t *testing.T) {
 			if backing != tt.wantBacking || isMapper != tt.wantMapper {
 				t.Fatalf("backingDevice(%s) = %s, %v; want %s, %v", tt.dev, backing, isMapper, tt.wantBacking, tt.wantMapper)
 			}
-			disk, err := parentDiskFromBlockDev(f.root, backing)
+			disk, err := f.sysfs().parentDisk(backing)
 			if err != nil {
 				t.Fatalf("parentDiskFromBlockDev(%s): %v", backing, err)
 			}
@@ -132,14 +70,14 @@ func TestParentDiskOfMapperFails(t *testing.T) {
 	f.disk("sda", "pci0000:00")
 	f.partition("sda", "sda5", "pci0000:00")
 	f.mapper("dm-0", "sda5")
-	if disk, err := parentDiskFromBlockDev(f.root, "/dev/dm-0"); err == nil {
+	if disk, err := f.sysfs().parentDisk("/dev/dm-0"); err == nil {
 		t.Fatalf("parentDiskFromBlockDev(/dev/dm-0) = %s, want an error", disk)
 	}
 }
 
 func TestBackingDeviceOfImageFile(t *testing.T) {
 	f := newFakeSysfs(t)
-	backing, isMapper, err := backingDevice(f.root, "/tmp/disk.img")
+	backing, isMapper, err := f.sysfs().backingDevice("/tmp/disk.img")
 	if err != nil || isMapper || backing != "/tmp/disk.img" {
 		t.Fatalf("backingDevice(/tmp/disk.img) = %s, %v, %v; want it unchanged", backing, isMapper, err)
 	}

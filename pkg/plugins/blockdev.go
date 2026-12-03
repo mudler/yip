@@ -9,12 +9,25 @@ import (
 	"strings"
 )
 
-// SysClassBlock is where the kernel lists block devices and their partitions.
-const SysClassBlock = "/sys/class/block"
+// blockSysfsDir is where the kernel lists block devices and their partitions.
+const blockSysfsDir = "/sys/class/block"
+
+// maxMapperDepth bounds how many stacked device-mapper devices backingDevice
+// follows, so a broken sysfs tree cannot loop forever.
+const maxMapperDepth = 8
 
 // ErrNotBlockDevice is returned when a disk has no entry in sysfs, which is
 // the case for disk image files.
 var ErrNotBlockDevice = errors.New("not a block device known to sysfs")
+
+// blockSysfs reads what the kernel knows about block devices from the sysfs
+// directory that lists them.
+type blockSysfs struct {
+	dir string
+}
+
+// sysfsBlock is the sysfs the layout plugin reads. Tests point it at a fake tree.
+var sysfsBlock = blockSysfs{dir: blockSysfsDir}
 
 // ResolveDisk follows the symlinks of a disk path, such as a
 // /dev/disk/by-id/* link, and returns the device it points to.
@@ -31,33 +44,29 @@ func ResolveDisk(path string) (string, error) {
 // A disk image file is not known to the kernel, its partition device is
 // derived from its file name.
 func PartitionDevice(disk string, number int) (string, error) {
-	return partitionDeviceIn(SysClassBlock, disk, number)
+	return sysfsBlock.partitionDevice(disk, number)
 }
 
-func partitionDeviceIn(sysClassBlock, disk string, number int) (string, error) {
+func (s blockSysfs) partitionDevice(disk string, number int) (string, error) {
 	resolved, err := ResolveDisk(disk)
 	if err != nil {
 		return "", err
 	}
-	node, err := PartitionDeviceFrom(sysClassBlock, resolved, number)
+	node, err := s.lookupPartition(resolved, number)
 	if errors.Is(err, ErrNotBlockDevice) {
 		return partitionDevicePath(resolved, number), nil
 	}
 	return node, err
 }
 
-// IsDeviceMapperDisk reports whether disk is a device-mapper device.
-func IsDeviceMapperDisk(disk string) bool {
-	return IsDeviceMapperDiskIn(SysClassBlock, disk)
-}
-
-// IsDeviceMapperDiskIn is IsDeviceMapperDisk reading the sysfs tree at sysClassBlock.
-func IsDeviceMapperDiskIn(sysClassBlock, disk string) bool {
-	_, err := os.Stat(filepath.Join(sysClassBlock, filepath.Base(disk), "dm"))
+// isDeviceMapper reports whether dev is a device-mapper device.
+func (s blockSysfs) isDeviceMapper(dev string) bool {
+	_, err := os.Stat(filepath.Join(s.dir, filepath.Base(dev), "dm"))
 	return err == nil
 }
 
-// PartitionDeviceFrom is PartitionDevice reading the sysfs tree at sysClassBlock.
+// lookupPartition finds the device node of partition number of an already
+// resolved disk.
 //
 // The kernel records which partitions belong to a disk, so the device is
 // looked up there instead of being derived from the disk name. That is the
@@ -69,17 +78,17 @@ func IsDeviceMapperDiskIn(sysClassBlock, disk string) bool {
 // A lookup by name, such as /dev/disk/by-partlabel/<name>, is not used on
 // purpose: it is global, so two disks with a partition of the same name make
 // it point to either of them.
-func PartitionDeviceFrom(sysClassBlock, disk string, number int) (string, error) {
+func (s blockSysfs) lookupPartition(disk string, number int) (string, error) {
 	name := filepath.Base(disk)
-	diskDir := filepath.Join(sysClassBlock, name)
+	diskDir := filepath.Join(s.dir, name)
 	if _, err := os.Stat(diskDir); err != nil {
 		return "", fmt.Errorf("%s: %w", disk, ErrNotBlockDevice)
 	}
 
 	var found string
 	var err error
-	if IsDeviceMapperDiskIn(sysClassBlock, disk) {
-		found, err = dmPartition(sysClassBlock, name, number)
+	if s.isDeviceMapper(disk) {
+		found, err = s.dmPartition(name, number)
 	} else {
 		found, err = kernelPartition(diskDir, number)
 	}
@@ -109,15 +118,15 @@ func kernelPartition(diskDir string, number int) (string, error) {
 
 // dmPartition finds the device-mapper device holding number among the holders
 // of a dm disk. kpartx names the dm uuid of the partitions "part<N>-<disk uuid>".
-func dmPartition(sysClassBlock, disk string, number int) (string, error) {
-	holders, err := os.ReadDir(filepath.Join(sysClassBlock, disk, "holders"))
+func (s blockSysfs) dmPartition(disk string, number int) (string, error) {
+	holders, err := os.ReadDir(filepath.Join(s.dir, disk, "holders"))
 	if err != nil {
 		return "", err
 	}
 	prefix := fmt.Sprintf("part%d-", number)
 	var matches []string
 	for _, h := range holders {
-		uuid, err := os.ReadFile(filepath.Join(sysClassBlock, h.Name(), "dm", "uuid"))
+		uuid, err := os.ReadFile(filepath.Join(s.dir, h.Name(), "dm", "uuid"))
 		if err != nil {
 			continue
 		}
@@ -137,6 +146,63 @@ func single(matches []string, notFound string) (string, error) {
 	default:
 		return "", fmt.Errorf("ambiguous, found %s", strings.Join(matches, ", "))
 	}
+}
+
+// backingDevice follows a device-mapper device down to the block device it
+// sits on, through <dev>/slaves. An opened LUKS volume /dev/dm-0 on /dev/sda5
+// resolves to /dev/sda5. Stacked mappings (LUKS on LVM) are followed all the
+// way down. Any other device is returned as is.
+// isMapper reports whether dev was a device-mapper device.
+func (s blockSysfs) backingDevice(dev string) (backing string, isMapper bool, err error) {
+	current := dev
+	for depth := 0; depth < maxMapperDepth; depth++ {
+		if !s.isDeviceMapper(current) {
+			return current, isMapper, nil
+		}
+		isMapper = true
+		slaves, err := os.ReadDir(filepath.Join(s.dir, filepath.Base(current), "slaves"))
+		if err != nil {
+			return "", true, fmt.Errorf("list devices under %s: %w", current, err)
+		}
+		if len(slaves) != 1 {
+			return "", true, fmt.Errorf("%s is on %d devices, expected exactly one", current, len(slaves))
+		}
+		current = filepath.Join("/dev", slaves[0].Name())
+	}
+	return "", true, fmt.Errorf("%s: more than %d stacked device-mapper devices", dev, maxMapperDepth)
+}
+
+// parentDisk returns the disk that a partition device belongs to.
+func (s blockSysfs) parentDisk(dev string) (string, error) {
+	// First check if its some kind of image file instead of a block device
+	// naively check if the path contains /dev/
+	if !strings.HasPrefix(dev, "/dev/") {
+		// Assume its an image file, return as is
+		return dev, ItsImageFileError{}
+	}
+
+	// Get the base name of the device
+	name := filepath.Base(dev) // "sda3", "nvme0n1p3", "mmcblk0p2", ...
+	fmt.Printf("Deriving parent disk for block device %s\n", dev)
+	sysClass := filepath.Join(s.dir, name)
+	fmt.Printf("Deriving parent disk for block device %s\n", sysClass)
+
+	// Read where it points to only if its a symlink
+	realSys, err := filepath.EvalSymlinks(sysClass)
+	if err != nil {
+		return "", fmt.Errorf("sysfs for %s: %w", dev, err)
+	}
+
+	// For partitions, realSys ends with ".../block/<disk>/<partition>"
+	// So parent directory basename is "<disk>"
+	parentName := filepath.Base(filepath.Dir(realSys))
+
+	// Sanity check: parent should exist in /sys/class/block
+	if _, err := os.Stat(filepath.Join(s.dir, parentName)); err != nil {
+		return "", fmt.Errorf("derive parent disk for %s (got %s): %w", dev, parentName, err)
+	}
+
+	return filepath.Join("/dev", parentName), nil
 }
 
 func readSysInt(path string) (int, bool) {

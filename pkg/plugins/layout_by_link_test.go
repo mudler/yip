@@ -12,6 +12,7 @@ import (
 // A layout whose disk is named through a /dev/disk/by-* link must format the
 // new partition, not the disk the link points to.
 func TestFormatPartitionDoesNotFormatTheDiskBehindAByLink(t *testing.T) {
+	useFakeSysfs(t, newFakeSysfs(t))
 	root := t.TempDir()
 	disk := filepath.Join(root, "disk.img")
 	if err := os.WriteFile(disk, nil, 0o644); err != nil {

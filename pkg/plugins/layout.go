@@ -547,7 +547,7 @@ func (dev *Disk) AddPartitions(parts []schema.Partition, l logger.Interface, con
 
 	// Device-mapper disks hold no kernel partitions, their partitions are
 	// separate dm devices that kpartx creates from the table.
-	isDM := IsDeviceMapperDiskIn(sysClassBlock, dev.Device)
+	isDM := sysfsBlock.isDeviceMapper(dev.Device)
 
 	// Only do this if the backend is a device
 	if devInfo.Mode()&os.ModeDevice != 0 && !isDM {
@@ -639,7 +639,7 @@ func FindDiskFromLabel(label string, fs vfs.FS) (Disk, error) {
 	// A label can be on a device-mapper device, such as an opened LUKS
 	// volume. Follow it down to the partition it sits on: that partition
 	// is what tells us the disk.
-	backing, isMapper, err := backingDevice(sysRoot, partDev)
+	backing, isMapper, err := sysfsBlock.backingDevice(partDev)
 	if err != nil {
 		return Disk{}, err
 	}
@@ -649,7 +649,7 @@ func FindDiskFromLabel(label string, fs vfs.FS) (Disk, error) {
 	}
 
 	// Map partition -> parent disk via sysfs directory structure
-	diskDev, err := parentDiskFromBlockDev(sysRoot, backing)
+	diskDev, err := sysfsBlock.parentDisk(backing)
 
 	if err != nil && !errors.Is(err, ItsImageFileError{}) {
 		return Disk{}, err
@@ -699,7 +699,7 @@ func labelIsOnLastPartition(dev Disk, label string, fs vfs.FS) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("resolve label %q: %w", label, err)
 	}
-	partDev, _, err = backingDevice(sysRoot, partDev)
+	partDev, _, err = sysfsBlock.backingDevice(partDev)
 	if err != nil {
 		return false, err
 	}
@@ -726,72 +726,6 @@ func PartitionNumberFromDevice(devPath string) (int, error) {
 		return 0, fmt.Errorf("no partition number in device %q: %w", base, err)
 	}
 	return number, nil
-}
-
-// sysRoot is the root that sysfs paths are resolved against. Only tests that
-// build a fake sysfs tree pass anything else.
-const sysRoot = "/"
-
-// maxMapperDepth bounds how many stacked device-mapper devices backingDevice
-// follows, so a broken sysfs tree cannot loop forever.
-const maxMapperDepth = 8
-
-// backingDevice follows a device-mapper device down to the block device it
-// sits on, through /sys/class/block/<dm>/slaves. An opened LUKS volume
-// /dev/dm-0 on /dev/sda5 resolves to /dev/sda5. Stacked mappings (LUKS on LVM)
-// are followed all the way down. Any other device is returned as is.
-// isMapper reports whether devPath was a device-mapper device.
-func backingDevice(root, devPath string) (backing string, isMapper bool, err error) {
-	current := devPath
-	for depth := 0; depth < maxMapperDepth; depth++ {
-		sysDev := filepath.Join(root, "sys/class/block", filepath.Base(current))
-		if !IsDeviceMapperDiskIn(filepath.Join(root, "sys/class/block"), current) {
-			return current, isMapper, nil
-		}
-		isMapper = true
-		slaves, err := os.ReadDir(filepath.Join(sysDev, "slaves"))
-		if err != nil {
-			return "", true, fmt.Errorf("list devices under %s: %w", current, err)
-		}
-		if len(slaves) != 1 {
-			return "", true, fmt.Errorf("%s is on %d devices, expected exactly one", current, len(slaves))
-		}
-		current = filepath.Join("/dev", slaves[0].Name())
-	}
-	return "", true, fmt.Errorf("%s: more than %d stacked device-mapper devices", devPath, maxMapperDepth)
-}
-
-func parentDiskFromBlockDev(root, devPath string) (string, error) {
-	// First check if its some kind of image file instead of a block device
-	// naively check if the path contains /dev/
-	if !strings.HasPrefix(devPath, "/dev/") {
-		// Assume its an image file, return as is
-		return devPath, ItsImageFileError{}
-	}
-
-	// Get the base name of the device
-	name := filepath.Base(devPath) // "sda3", "nvme0n1p3", "mmcblk0p2", ...
-	fmt.Printf("Deriving parent disk for block device %s\n", devPath)
-	sysClass := filepath.Join(root, "sys/class/block", name)
-	fmt.Printf("Deriving parent disk for block device %s\n", sysClass)
-
-	// Read where it points to only if its a symlink
-	realSys, err := filepath.EvalSymlinks(sysClass)
-	if err != nil {
-		return "", fmt.Errorf("sysfs for %s: %w", devPath, err)
-	}
-
-	// For partitions, realSys ends with ".../block/<disk>/<partition>"
-	// So parent directory basename is "<disk>"
-	parentDir := filepath.Dir(realSys)
-	parentName := filepath.Base(parentDir)
-
-	// Sanity check: parent should exist in /sys/class/block
-	if _, err := os.Stat(filepath.Join(root, "sys/class/block", parentName)); err != nil {
-		return "", fmt.Errorf("derive parent disk for %s (got %s): %w", devPath, parentName, err)
-	}
-
-	return filepath.Join("/dev", parentName), nil
 }
 
 func (dev *Disk) CheckDiskFreeSpaceMiB(minSpace uint64) bool {
@@ -821,14 +755,11 @@ func partitionDevicePath(basedevice string, partNum int) string {
 	return fmt.Sprintf("%s%d", basedevice, partNum)
 }
 
-// sysClassBlock is the sysfs tree the partition devices are looked up in.
-var sysClassBlock = SysClassBlock
-
 // formatPartition formats the given partition using mkfs commands.
 // It expects the disk to be already partitioned.
 // It expects the disk to not be open by any other process.
 func formatPartition(part Partition, basedevice string, console Console) (string, error) {
-	device, err := partitionDeviceIn(sysClassBlock, basedevice, part.PartNumber)
+	device, err := sysfsBlock.partitionDevice(basedevice, part.PartNumber)
 	if err != nil {
 		return "", err
 	}
@@ -957,7 +888,7 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	// The partition map of a device-mapper disk keeps its old size until
 	// kpartx updates it, and the filesystem cannot grow into space the map
 	// does not cover.
-	if IsDeviceMapperDiskIn(sysClassBlock, dev.Device) {
+	if sysfsBlock.isDeviceMapper(dev.Device) {
 		if out, err := console.Run("kpartx -u " + dev.Device); err != nil {
 			_ = d.Close()
 			return fmt.Errorf("could not update the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
@@ -975,7 +906,7 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 
 	partNumber := len(gptTable.Partitions)
 
-	device, err := partitionDeviceIn(sysClassBlock, dev.Device, partNumber)
+	device, err := sysfsBlock.partitionDevice(dev.Device, partNumber)
 	if err != nil {
 		_ = d.Close()
 		return err
