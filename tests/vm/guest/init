@@ -1,7 +1,13 @@
 #!/bin/busybox.static sh
-# Runs as PID 1 in the test guest. It builds a device-mapper disk on a loop
-# device, which is what multipath hands to yip, and runs two yip stages on it,
-# one addressing the disk by a udev link and one by the filesystem label.
+# Runs as PID 1 in the test guest. It builds a device-mapper disk, which is
+# what multipath hands to yip, and runs two yip stages on it, one addressing the
+# disk by a udev link and one by the filesystem label. The kernel command line
+# selects how the disk is made:
+#
+#   yip_scenario=loop       dmsetup maps a loop device (the default)
+#   yip_scenario=multipath  the host attached one image twice, multipathd merges
+#                           the two paths into one disk
+#
 # Each check prints "VM-RESULT PASS <step>" or "VM-RESULT FAIL <step>" on the
 # console, the host test reads those lines.
 
@@ -20,8 +26,13 @@ finish() {
   poweroff -f
 }
 
-modprobe loop
-modprobe dm_mod
+scenario=loop
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in yip_scenario=*) scenario=${arg#yip_scenario=} ;; esac
+done
+
+# Modules the guest kernel ships as modules. Missing ones are built in.
+modprobe -a loop dm_mod virtio_scsi sd_mod dm_multipath dm_round_robin 2>/dev/null
 
 # udev makes the /dev/disk/by-* links and the dm-uuid links yip is given.
 mkdir -p /run/udev
@@ -29,21 +40,62 @@ udevd --daemon
 udevadm trigger --action=add
 udevadm settle
 
-truncate -s 512M /disk.img
-loop=$(losetup -f)
-losetup "$loop" /disk.img
-sectors=$(blockdev --getsz "$loop")
-dmsetup create mp --uuid mpath-test0 --table "0 $sectors linear $loop 0"
-udevadm settle
-echo "dm disk: $(readlink -f /dev/mapper/mp), uuid $(cat /sys/class/block/dm-0/dm/uuid)"
+case "$scenario" in
+loop)
+  truncate -s 512M /disk.img
+  loop=$(losetup -f)
+  losetup "$loop" /disk.img
+  sectors=$(blockdev --getsz "$loop")
+  dmsetup create mp --uuid mpath-test0 --table "0 $sectors linear $loop 0"
+  udevadm settle
+  mapname=mp
+  ;;
+multipath)
+  mkdir -p /etc /run/multipath /var/lib/multipath
+  cat >/etc/multipath.conf <<'CONF'
+defaults {
+  user_friendly_names yes
+  find_multipaths no
+}
+blacklist {
+  devnode "^(loop|ram|dm-)[0-9]*"
+}
+CONF
+  multipathd
+  mapname=
+  for i in $(seq 1 30); do
+    mapname=$(dmsetup ls --target multipath 2>/dev/null | awk '$1 != "No" {print $1; exit}')
+    [ -n "$mapname" ] && break
+    multipath -v2 >/dev/null 2>&1
+    sleep 1
+  done
+  udevadm settle
+  echo "multipath maps:"; multipath -ll 2>&1
+  ;;
+esac
 
-cat >/tmp/add.yaml <<'YAML'
+disk=/dev/mapper/$mapname
+diskdm=$(dmsetup info -c --noheadings -o blkdevname "$mapname")
+diskuuid=$(cat "/sys/class/block/$diskdm/dm/uuid" 2>/dev/null)
+echo "dm disk: $disk is $diskdm, uuid $diskuuid"
+
+if [ "$scenario" = multipath ]; then
+  paths=$(ls "/sys/class/block/$diskdm/slaves" 2>/dev/null | wc -l)
+  echo "paths under $diskdm: $paths"
+  if [ -n "$mapname" ] && [ "$paths" -eq 2 ]; then
+    pass multipath_map
+  else
+    fail multipath_map
+  fi
+fi
+
+cat >/tmp/add.yaml <<YAML
 stages:
   default:
     - name: add a partition to the device-mapper disk
       layout:
         device:
-          path: /dev/disk/by-id/dm-uuid-mpath-test0
+          path: /dev/disk/by-id/dm-uuid-$diskuuid
           init_disk: true
         add_partitions:
           - fsLabel: DATA
@@ -66,7 +118,7 @@ YAML
 # The partition devices kpartx makes are dm devices, found through the holders
 # of the disk like yip does.
 data_device() {
-  for h in /sys/class/block/dm-0/holders/*; do
+  for h in /sys/class/block/$diskdm/holders/*; do
     [ -e "$h" ] || continue
     case "$(cat "$h/dm/uuid")" in part1-*) echo "/dev/$(basename "$h")"; return 0 ;; esac
   done

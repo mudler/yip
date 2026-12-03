@@ -18,6 +18,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,51 @@ import (
 )
 
 func TestLayoutOnADeviceMapperDisk(t *testing.T) {
+	log := bootGuest(t, "loop", nil)
+	for _, step := range []string{"add_partitions", "expand_partition"} {
+		expectPass(t, log, step)
+	}
+}
+
+// TestLayoutOnAMultipathDisk gives the guest one disk image through two SCSI
+// controllers, with the same serial and WWN on both. multipathd in the guest
+// merges them into one device-mapper disk, which yip then partitions.
+func TestLayoutOnAMultipathDisk(t *testing.T) {
+	image := filepath.Join(t.TempDir(), "multipath.img")
+	f, err := os.Create(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(512 << 20); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	args := []string{}
+	for i := 0; i < 2; i++ {
+		args = append(args,
+			"-drive", fmt.Sprintf("if=none,id=path%d,file=%s,format=raw,file.locking=off", i, image),
+			"-device", fmt.Sprintf("virtio-scsi-pci,id=ctl%d", i),
+			"-device", fmt.Sprintf("scsi-hd,bus=ctl%d.0,drive=path%d,serial=YIPMPATH0001,wwn=0x5000c50015ea71ac,share-rw=on", i, i),
+		)
+	}
+	log := bootGuest(t, "multipath", args)
+	for _, step := range []string{"multipath_map", "add_partitions", "expand_partition"} {
+		expectPass(t, log, step)
+	}
+}
+
+func expectPass(t *testing.T, log, step string) {
+	t.Helper()
+	if !strings.Contains(log, "VM-RESULT PASS "+step) {
+		t.Errorf("step %s did not pass in the guest", step)
+	}
+}
+
+// bootGuest builds yip and the initramfs, boots the guest with the given
+// scenario and returns what it printed on the console.
+func bootGuest(t *testing.T, scenario string, extra []string) string {
+	t.Helper()
 	if os.Getenv("YIP_VM") == "" {
 		t.Skip("set YIP_VM=1 to boot the QEMU guest")
 	}
@@ -66,11 +112,12 @@ func TestLayoutOnADeviceMapperDisk(t *testing.T) {
 		"-nographic", "-no-reboot",
 		"-kernel", filepath.Join(cache, "rootfs", "boot", "vmlinuz-virt"),
 		"-initrd", initramfs,
-		"-append", "console=ttyS0 panic=-1 quiet",
+		"-append", "console=ttyS0 panic=-1 quiet yip_scenario=" + scenario,
 	}
 	if _, err := os.Stat("/dev/kvm"); err == nil && runtime.GOARCH == "amd64" {
 		args = append(args, "-enable-kvm", "-cpu", "host")
 	}
+	args = append(args, extra...)
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, qemu, args...)
 	cmd.Stdout = &out
@@ -79,16 +126,12 @@ func TestLayoutOnADeviceMapperDisk(t *testing.T) {
 		t.Logf("guest output:\n%s", out.String())
 		t.Fatalf("qemu: %v", err)
 	}
-
-	log := out.String()
-	for _, step := range []string{"add_partitions", "expand_partition"} {
-		if !strings.Contains(log, "VM-RESULT PASS "+step) {
-			t.Errorf("step %s did not pass in the guest", step)
+	t.Cleanup(func() {
+		if t.Failed() || testing.Verbose() {
+			t.Logf("guest output:\n%s", out.String())
 		}
-	}
-	if t.Failed() || testing.Verbose() {
-		t.Logf("guest output:\n%s", log)
-	}
+	})
+	return out.String()
 }
 
 func run(t *testing.T, dir string, env []string, name string, args ...string) {
