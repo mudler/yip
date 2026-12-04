@@ -33,7 +33,7 @@ func (f *fakeSysfs) dir() string {
 
 // sysfs reads the fake tree.
 func (f *fakeSysfs) sysfs() blockSysfs {
-	return blockSysfs{dir: f.dir()}
+	return blockSysfs{dir: f.dir(), isNode: func(os.FileInfo) bool { return true }}
 }
 
 // useFakeSysfs points the layout plugin at the fake tree for the test.

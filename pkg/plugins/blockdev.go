@@ -27,6 +27,9 @@ var ErrNotBlockDevice = errors.New("not a block device known to sysfs")
 // directory that lists them.
 type blockSysfs struct {
 	dir string
+	// isNode tells whether a file is a device node. Only tests set it, to use
+	// plain files as stand-ins for devices. It defaults to the file mode.
+	isNode func(os.FileInfo) bool
 }
 
 // sysfsBlock is the sysfs the layout plugin reads. Tests point it at a fake tree.
@@ -62,14 +65,18 @@ func (s blockSysfs) partitionDevice(disk string, number int) (string, error) {
 	return node, err
 }
 
-// name returns the name sysfs uses for dev. For a device node it is found by
-// device number, so it does not matter whether dev is the node itself,
-// /dev/dm-N or a link such as /dev/mapper/<name> or /dev/disk/by-id/<id>. A path
-// that is not a device node, such as a fake in a test, is looked up by the
-// name it points to.
+// name returns the name sysfs uses for dev, or "" when dev is a regular file:
+// an image file is not a block device, whatever its name is. For a device node
+// the name is found by device number, so it does not matter whether dev is the
+// node itself, /dev/dm-N or a link such as /dev/mapper/<name> or
+// /dev/disk/by-id/<id>. A path that does not exist, such as a fake in a test,
+// is looked up by the name it points to.
 func (s blockSysfs) name(dev string) string {
-	if fi, err := os.Stat(dev); err == nil && fi.Mode()&os.ModeDevice != 0 {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+	if fi, err := os.Stat(dev); err == nil {
+		if !s.node(fi) {
+			return ""
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && fi.Mode()&os.ModeDevice != 0 {
 			rdev := uint64(st.Rdev)
 			byNumber := filepath.Join(s.dir, "..", "..", "dev", "block",
 				fmt.Sprintf("%d:%d", unix.Major(rdev), unix.Minor(rdev)))
@@ -84,8 +91,18 @@ func (s blockSysfs) name(dev string) string {
 	return filepath.Base(dev)
 }
 
+func (s blockSysfs) node(fi os.FileInfo) bool {
+	if s.isNode != nil {
+		return s.isNode(fi)
+	}
+	return fi.Mode()&os.ModeDevice != 0
+}
+
 // isDeviceMapper reports whether dev is a device-mapper device.
 func (s blockSysfs) isDeviceMapper(dev string) bool {
+	if s.name(dev) == "" {
+		return false
+	}
 	_, err := os.Stat(filepath.Join(s.dir, s.name(dev), "dm"))
 	return err == nil
 }
@@ -106,7 +123,7 @@ func (s blockSysfs) isDeviceMapper(dev string) bool {
 func (s blockSysfs) lookupPartition(disk string, number int) (string, error) {
 	name := s.name(disk)
 	diskDir := filepath.Join(s.dir, name)
-	if _, err := os.Stat(diskDir); err != nil {
+	if _, err := os.Stat(diskDir); name == "" || err != nil {
 		return "", fmt.Errorf("%s: %w", disk, ErrNotBlockDevice)
 	}
 
@@ -177,6 +194,9 @@ func single(matches []string, notFound string) (string, error) {
 // device that kpartx made on a device-mapper disk. kpartx gives those devices
 // the dm uuid "part<N>-<uuid of the disk>".
 func (s blockSysfs) kpartxNumber(dev string) (int, bool) {
+	if s.name(dev) == "" {
+		return 0, false
+	}
 	uuid, err := os.ReadFile(filepath.Join(s.dir, s.name(dev), "dm", "uuid"))
 	if err != nil {
 		return 0, false

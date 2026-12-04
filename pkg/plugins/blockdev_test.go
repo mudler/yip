@@ -278,3 +278,32 @@ func TestPartitionNumberOfAKpartxPartitionComesFromTheDmUUID(t *testing.T) {
 		t.Errorf("partitionNumber(/dev/sda4) = %d, %v, want 4", n, err)
 	}
 }
+
+// A regular file is an image, whatever its name is. An image called sda must
+// not be taken for the host disk /dev/sda: sysfs lists names, and the name
+// alone says nothing about what the path points to.
+func TestAnImageFileNamedLikeAHostDiskIsNotThatDisk(t *testing.T) {
+	f := newFakeSysfs(t)
+	f.plainDisk("sda", "sda1")
+	f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
+	// No isNode override: only a device node counts as a block device.
+	sysfs := blockSysfs{dir: f.dir()}
+
+	dir := t.TempDir()
+	for _, name := range []string{"sda", "dm-0"} {
+		image := filepath.Join(dir, name)
+		if err := os.WriteFile(image, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := sysfs.partitionDevice(image, 1)
+		if err != nil {
+			t.Fatalf("partitionDevice(%s) error = %v", image, err)
+		}
+		if want := partitionDevicePath(image, 1); got != want {
+			t.Errorf("partitionDevice(%s) = %q, want %q", image, got, want)
+		}
+		if sysfs.isDeviceMapper(image) {
+			t.Errorf("isDeviceMapper(%s) = true, want false for an image file", image)
+		}
+	}
+}
