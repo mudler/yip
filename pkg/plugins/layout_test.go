@@ -320,20 +320,6 @@ var _ = Describe("Layout", Label("layout"), func() {
 			}, fs, testConsole)).To(Succeed())
 			Expect(testConsole.Cmds.Len()).To(Equal(0))
 		})
-		It("Builds the partition device from a link outside /dev/disk/by-* as given", func() {
-			Expect(fs.Mkdir("/dev/mapper", 0755)).Should(BeNil())
-			Expect(fs.Symlink(devicePath, "/dev/mapper/SOMEDISK")).Should(BeNil())
-			testConsole := console.New()
-			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
-			testConsole.AddCmd(console.CmdMock{Cmd: "mkfs.ext2 /tmp/go-vfs-.*/dev/mapper/SOMEDISK1", UseRegexp: true})
-			Expect(Layout(l, schema.Stage{
-				Layout: schema.Layout{
-					Device: &schema.Device{Path: "/dev/mapper/SOMEDISK"},
-					Parts:  []schema.Partition{{PLabel: label, Size: 100}},
-				},
-			}, fs, testConsole)).To(Succeed())
-			Expect(testConsole.Cmds.Len()).To(Equal(0))
-		})
 		It("Fails to add a partition of 1025MiB, there are only 1024MiB available", func() {
 			testConsole := console.New()
 			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})

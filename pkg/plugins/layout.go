@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -41,14 +42,15 @@ const (
 	fat32MagicOffset2        = 90
 	fat16Magic               = "FAT"
 	fat32Magic               = "FAT32"
-	btrfsMagicOffset1        = 0x40
-	btrfsMagicOffset2        = 0x48
-	btrfsMagic               = "_BHRfS_M"
-	xfsMagicOffset1          = 0
-	xfsMagicOffset2          = 4
-	xfsMagic                 = "XFSB"
-	swapMagicSignature       = "SWAPSPACE2"
-	OneMiBInBytes            = 1024 * 1024
+	// The btrfs superblock starts 64 KiB into the partition, its magic is 64
+	// bytes into the superblock.
+	btrfsMagicOffset   = 0x10000 + 0x40
+	btrfsMagic         = "_BHRfS_M"
+	xfsMagicOffset1    = 0
+	xfsMagicOffset2    = 4
+	xfsMagic           = "XFSB"
+	swapMagicSignature = "SWAPSPACE2"
+	OneMiBInBytes      = 1024 * 1024
 	// gptTailSectors is the space at the end of the disk reserved for the backup
 	// GPT: 1 sector for the header plus 32 sectors for the 128 entries partition
 	// array. The last sector a partition may use is therefore LastS-34.
@@ -71,6 +73,10 @@ type Disk struct {
 	SectorS uint64
 	LastS   uint64
 	Parts   []Partition
+	// Mapper is the device-mapper device (for example /dev/dm-0, an opened
+	// LUKS volume) the label resolved to. It is empty when the label is
+	// directly on a partition of Device.
+	Mapper string
 }
 
 type Partition struct {
@@ -159,8 +165,9 @@ func (RealFilesystemDetector) DetectFileSystemType(part *gpt.Partition, d *disk.
 		return Fat, nil
 	}
 
-	// btrfs: "_BHRfS_M" at offset 0x40
-	if len(buf) > 0x47 && bytes.Equal(buf[btrfsMagicOffset1:btrfsMagicOffset2], []byte(btrfsMagic)) {
+	// btrfs: "_BHRfS_M" in the superblock at 64 KiB, beyond the buffer read above
+	btrfsBuf := make([]byte, len(btrfsMagic))
+	if _, err := d.Backend.ReadAt(btrfsBuf, startOffset+btrfsMagicOffset); err == nil && bytes.Equal(btrfsBuf, []byte(btrfsMagic)) {
 		return Btrfs, nil
 	}
 
@@ -230,7 +237,7 @@ func Layout(l logger.Interface, s schema.Stage, fs vfs.FS, console Console) erro
 			LogicalSectorSize:  int(d.LogicalBlocksize),
 			PhysicalSectorSize: int(d.PhysicalBlocksize),
 		}
-		err = d.Partition(table)
+		err = partitionDisk(d, table, sysfsBlock.isDeviceMapper(s.Layout.Device.Path))
 		if err != nil {
 			l.Debugf("Disk initialization failed during partitioning: %s", err)
 			_ = d.Close()
@@ -305,6 +312,14 @@ func Layout(l logger.Interface, s schema.Stage, fs vfs.FS, console Console) erro
 
 	l.Debugf("Checking for layout expansion on device %s", dev.Device)
 	if s.Layout.Expand != nil {
+		// Growing a partition under a device-mapper device would also need
+		// the mapping resized before the filesystem. For LUKS2 that needs
+		// the volume key, which the layout plugin does not have, so leave
+		// the device alone instead of failing the stage on every boot.
+		if dev.Mapper != "" {
+			l.Infof("%s is on the device-mapper device %s, skipping expansion: growing a partition under device-mapper (such as an encrypted LUKS volume) is not supported", s.Layout.Device.Label, dev.Mapper)
+			return nil
+		}
 		// Expansion always grows the last partition of the disk. When the device
 		// was selected by label, make sure that label is on the last partition,
 		// otherwise we would silently grow a different partition over it.
@@ -533,8 +548,12 @@ func (dev *Disk) AddPartitions(parts []schema.Partition, l logger.Interface, con
 		return err
 	}
 
+	// Device-mapper disks hold no kernel partitions, their partitions are
+	// separate dm devices that kpartx creates from the table.
+	isDM := sysfsBlock.isDeviceMapper(dev.Device)
+
 	// Only do this if the backend is a device
-	if devInfo.Mode()&os.ModeDevice != 0 {
+	if devInfo.Mode()&os.ModeDevice != 0 && !isDM {
 		err = kernelAddPartitions(l, d, partitionsToInform)
 		if err != nil {
 			l.Warnf("Could not inform kernel of new partitions via BLKPG ioctl: %s", err)
@@ -547,6 +566,12 @@ func (dev *Disk) AddPartitions(parts []schema.Partition, l logger.Interface, con
 	err = d.Close()
 	if err != nil {
 		return err
+	}
+
+	if isDM {
+		if out, err := console.Run("kpartx -a " + dev.Device); err != nil {
+			return fmt.Errorf("could not create the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
+		}
 	}
 
 	_, _ = console.Run("udevadm trigger && udevadm settle")
@@ -614,8 +639,20 @@ func FindDiskFromLabel(label string, fs vfs.FS) (Disk, error) {
 		return Disk{}, fmt.Errorf("resolve label %q: %w", label, err)
 	}
 
+	// A label can be on a device-mapper device, such as an opened LUKS
+	// volume. Follow it down to the partition it sits on: that partition
+	// is what tells us the disk.
+	backing, isMapper, err := sysfsBlock.backingDevice(partDev)
+	if err != nil {
+		return Disk{}, err
+	}
+	mapper := ""
+	if isMapper {
+		mapper = partDev
+	}
+
 	// Map partition -> parent disk via sysfs directory structure
-	diskDev, err := parentDiskFromBlockDev(partDev)
+	diskDev, err := sysfsBlock.parentDisk(backing)
 
 	if err != nil && !errors.Is(err, ItsImageFileError{}) {
 		return Disk{}, err
@@ -645,6 +682,7 @@ func FindDiskFromLabel(label string, fs vfs.FS) (Disk, error) {
 		SectorS: uint64(d.LogicalBlocksize),
 		LastS:   uint64(d.Size / d.LogicalBlocksize),
 		Parts:   GetParts(d),
+		Mapper:  mapper,
 	}, nil
 }
 
@@ -664,7 +702,11 @@ func labelIsOnLastPartition(dev Disk, label string, fs vfs.FS) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("resolve label %q: %w", label, err)
 	}
-	partNumber, err := PartitionNumberFromDevice(partDev)
+	partDev, _, err = sysfsBlock.backingDevice(partDev)
+	if err != nil {
+		return false, err
+	}
+	partNumber, err := sysfsBlock.partitionNumber(partDev)
 	if err != nil {
 		return false, err
 	}
@@ -687,39 +729,6 @@ func PartitionNumberFromDevice(devPath string) (int, error) {
 		return 0, fmt.Errorf("no partition number in device %q: %w", base, err)
 	}
 	return number, nil
-}
-
-func parentDiskFromBlockDev(devPath string) (string, error) {
-	// First check if its some kind of image file instead of a block device
-	// naively check if the path contains /dev/
-	if !strings.HasPrefix(devPath, "/dev/") {
-		// Assume its an image file, return as is
-		return devPath, ItsImageFileError{}
-	}
-
-	// Get the base name of the device
-	name := filepath.Base(devPath) // "sda3", "nvme0n1p3", "mmcblk0p2", ...
-	fmt.Printf("Deriving parent disk for block device %s\n", devPath)
-	sysClass := filepath.Join("/sys/class/block", name)
-	fmt.Printf("Deriving parent disk for block device %s\n", sysClass)
-
-	// Read where it points to only if its a symlink
-	realSys, err := filepath.EvalSymlinks(sysClass)
-	if err != nil {
-		return "", fmt.Errorf("sysfs for %s: %w", devPath, err)
-	}
-
-	// For partitions, realSys ends with ".../block/<disk>/<partition>"
-	// So parent directory basename is "<disk>"
-	parentDir := filepath.Dir(realSys)
-	parentName := filepath.Base(parentDir)
-
-	// Sanity check: parent should exist in /sys/class/block
-	if _, err := os.Stat(filepath.Join("/sys/class/block", parentName)); err != nil {
-		return "", fmt.Errorf("derive parent disk for %s (got %s): %w", devPath, parentName, err)
-	}
-
-	return filepath.Join("/dev", parentName), nil
 }
 
 func (dev *Disk) CheckDiskFreeSpaceMiB(minSpace uint64) bool {
@@ -753,16 +762,10 @@ func partitionDevicePath(basedevice string, partNum int) string {
 // It expects the disk to be already partitioned.
 // It expects the disk to not be open by any other process.
 func formatPartition(part Partition, basedevice string, console Console) (string, error) {
-	// A /dev/disk/by-* link names the whole disk, so the partition device has
-	// to be built from the disk it points to.
-	if strings.Contains(basedevice, "/dev/disk/") && strings.Contains(basedevice, "/by-") {
-		resolved, err := filepath.EvalSymlinks(basedevice)
-		if err != nil {
-			return "", fmt.Errorf("could not resolve disk link %s: %w", basedevice, err)
-		}
-		basedevice = resolved
+	device, err := sysfsBlock.partitionDevice(basedevice, part.PartNumber)
+	if err != nil {
+		return "", err
 	}
-	device := partitionDevicePath(basedevice, part.PartNumber)
 
 	mkfs := MkfsCall{part: part, customOpts: []string{}, dev: device}
 	return mkfs.Apply(console)
@@ -876,7 +879,7 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	}
 	// We have to set Size to 0 so the GPT library recalculates it
 	part.Size = 0
-	err = d.Partition(gptTable)
+	err = partitionDisk(d, gptTable, sysfsBlock.isDeviceMapper(dev.Device))
 	if err != nil {
 		_ = d.Close()
 		return err
@@ -885,7 +888,26 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	// in use the re-read fails.
 	_ = d.ReReadPartitionTable()
 	syscall.Sync()
+	// The partition map of a device-mapper disk keeps its old size until
+	// kpartx updates it, and the filesystem cannot grow into space the map
+	// does not cover.
+	isDM := sysfsBlock.isDeviceMapper(dev.Device)
+	if isDM {
+		if out, err := console.Run("kpartx -u " + dev.Device); err != nil {
+			_ = d.Close()
+			return fmt.Errorf("could not update the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
+		}
+	}
 	_, _ = console.Run("udevadm trigger && udevadm settle")
+	// The filesystem is read through the disk below, but it was written through
+	// the partition device. The kernel caches each device separately, so the disk
+	// can still hold the zeros it read before the filesystem was made.
+	if isDM {
+		if err := dropBufferCache(d); err != nil {
+			_ = d.Close()
+			return fmt.Errorf("could not flush the buffers of %s: %w", dev.Device, err)
+		}
+	}
 
 	// Now resize the underlying filesystem
 	filesystem, err := DefaultFilesystemDetector.DetectFileSystemType(part, d)
@@ -897,16 +919,16 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 
 	partNumber := len(gptTable.Partitions)
 
-	resolvedDevPath, err := filepath.EvalSymlinks(dev.Device)
+	device, err := sysfsBlock.partitionDevice(dev.Device, partNumber)
 	if err != nil {
-		// If resolving symlinks fails, fall back to the original device path
-		resolvedDevPath = dev.Device
+		_ = d.Close()
+		return err
 	}
-
-	device := partitionDevicePath(resolvedDevPath, partNumber)
 	_ = d.Close()
 
-	return DefaultGrowFsToMax.GrowFSToMax(device, filesystem)
+	return retryWhileMissing(deviceNodeTimeout, func() error {
+		return DefaultGrowFsToMax.GrowFSToMax(device, filesystem)
+	})
 }
 
 func (dev *Disk) MatchPartitionFSLabel(label string) bool {
@@ -1060,6 +1082,54 @@ func GetParts(d *disk.Disk) []Partition {
 		})
 	}
 	return parts
+}
+
+// dropBufferCache discards the cached blocks of the disk (BLKFLSBUF). A disk
+// image file has no buffers of its own, so there is nothing to drop.
+// deviceNodeTimeout is how long to keep trying while a partition device is
+// missing after the kernel re-read the partition table.
+var deviceNodeTimeout = 10 * time.Second
+
+// retryWhileMissing runs fn again as long as it fails because a device does not
+// exist, until the timeout. The kernel removes and adds the partition devices
+// while it re-reads the partition table, which udev asks for when a program
+// closes a disk it wrote to, so a partition device can vanish for a moment
+// after udev settled.
+func retryWhileMissing(timeout time.Duration, fn func() error) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := fn()
+		if err == nil || !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func dropBufferCache(d *disk.Disk) error {
+	info, err := d.Backend.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeDevice == 0 {
+		return nil
+	}
+	f, err := d.Backend.Sys()
+	if err != nil {
+		return err
+	}
+	return unix.IoctlSetInt(int(f.Fd()), unix.BLKFLSBUF, 0)
+}
+
+// partitionDisk writes the table to the disk. The kernel does not scan a
+// device-mapper disk for partitions, so asking it to re-read the table fails
+// there. The table is already written at that point and kpartx makes the
+// partition devices from it, so the failure is ignored for those disks.
+func partitionDisk(d *disk.Disk, table partition.Table, deviceMapper bool) error {
+	if deviceMapper {
+		return writePartitionTable(d, table)
+	}
+	return d.Partition(table)
 }
 
 // writePartitionTable writes the given partition table to the disk and updates the disk's Table field.

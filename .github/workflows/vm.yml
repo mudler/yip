@@ -1,0 +1,45 @@
+name: QEMU layout tests
+# Boots a QEMU guest with a real kernel to run the layout plugin on
+# device-mapper, multipath and plain disks. It is a separate workflow so that
+# its failure does not hide the result of the unit tests.
+on:
+  pull_request:
+    paths:
+      - 'pkg/plugins/layout*.go'
+      - 'pkg/plugins/blockdev*.go'
+      - 'pkg/plugins/sysfs*.go'
+      - 'tests/vm/**'
+      - '.github/workflows/vm.yml'
+  workflow_dispatch:
+
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      YIP_VM: "1"
+      YIP_VM_CACHE: ${{ github.workspace }}/.vm-cache
+    steps:
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.x
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Install QEMU and cpio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 cpio
+      - name: Allow KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Cache the Alpine userland of the guest
+        uses: actions/cache@v4
+        with:
+          path: .vm-cache
+          key: yip-vm-${{ hashFiles('tests/vm/guest/build-rootfs.sh') }}
+      - name: Run the VM tests
+        run: go test -tags vm -count=1 -v -timeout 40m ./tests/vm

@@ -1,0 +1,398 @@
+#!/bin/busybox.static sh
+# Runs as PID 1 in the test guest. It runs two yip stages on a disk, one
+# addressing the disk by a udev link and one by the filesystem label. The kernel
+# command line selects the disk:
+#
+#   yip_scenario=loop       dmsetup maps a loop device (the default)
+#   yip_scenario=multipath  the host attached one image twice, multipathd merges
+#                           the two paths into one device-mapper disk
+#   yip_scenario=plain      the host attached a SCSI, an NVMe and a virtio disk
+#   yip_fs=<fs>            filesystem of the partition in the loop, multipath and plain
+#                           scenarios (default ext4)
+#   yip_phase=1|2          with the multipath and plain scenarios: 1 only adds the
+#                           partition, 2 only grows it. The host boots the guest
+#                           twice with the same disks, so 2 runs after a reboot.
+#   yip_pathfail=1         with the multipath scenario: one of the two paths is taken
+#                           offline before yip runs
+#   yip_scenario=twodisks   two virtio disks that each get a partition with the same name
+#   yip_scenario=luks       like plain, but the filesystem is inside a LUKS volume
+#   yip_scenario=luks-dm    like loop, but the filesystem is inside a LUKS volume
+#
+# Each check prints "VM-RESULT PASS <step>" or "VM-RESULT FAIL <step>" on the
+# console, the host test reads those lines.
+
+/bin/busybox.static --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+
+pass() { echo "VM-RESULT PASS $1"; }
+fail() { echo "VM-RESULT FAIL $1"; }
+
+finish() {
+  echo "VM-DONE"
+  poweroff -f
+}
+
+scenario=loop
+fstype=ext4
+phase=
+pathfail=
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    yip_scenario=*) scenario=${arg#yip_scenario=} ;;
+    yip_fs=*) fstype=${arg#yip_fs=} ;;
+    yip_phase=*) phase=${arg#yip_phase=} ;;
+    yip_pathfail=1) pathfail=1 ;;
+  esac
+done
+
+# Modules the guest kernel ships as modules. Missing ones are built in.
+modprobe -a loop dm_mod dm_crypt xfs btrfs virtio_scsi sd_mod dm_multipath dm_round_robin 2>/dev/null
+
+# udev makes the /dev/disk/by-* links and the dm-uuid links yip is given.
+mkdir -p /run/udev
+udevd --daemon
+udevadm trigger --action=add
+udevadm settle
+
+case "$scenario" in
+loop|luks-dm)
+  truncate -s 400M /disk.img
+  loop=$(losetup -f)
+  losetup "$loop" /disk.img
+  sectors=$(blockdev --getsz "$loop")
+  dmsetup create mp --uuid mpath-test0 --table "0 $sectors linear $loop 0"
+  udevadm settle
+  mapname=mp
+  ;;
+plain|luks|twodisks)
+  modprobe -a nvme virtio_blk 2>/dev/null
+  udevadm settle
+  ;;
+multipath)
+  mkdir -p /etc /run/multipath /var/lib/multipath
+  cat >/etc/multipath.conf <<'CONF'
+defaults {
+  user_friendly_names yes
+  find_multipaths no
+}
+blacklist {
+  devnode "^(loop|ram|dm-)[0-9]*"
+}
+CONF
+  multipathd
+  mapname=
+  for i in $(seq 1 30); do
+    mapname=$(dmsetup ls --target multipath 2>/dev/null | awk '$1 != "No" {print $1; exit}')
+    [ -n "$mapname" ] && break
+    multipath -v2 >/dev/null 2>&1
+    sleep 1
+  done
+  udevadm settle
+  echo "multipath maps:"; multipath -ll 2>&1
+  ;;
+esac
+
+if [ "$scenario" != plain ] && [ "$scenario" != luks ] && [ "$scenario" != twodisks ]; then
+  diskdm=$(dmsetup info -c --noheadings -o blkdevname "$mapname")
+  diskuuid=$(cat "/sys/class/block/$diskdm/dm/uuid" 2>/dev/null)
+  echo "dm disk: /dev/mapper/$mapname is $diskdm, uuid $diskuuid"
+fi
+
+if [ "$scenario" = multipath ]; then
+  paths=$(ls "/sys/class/block/$diskdm/slaves" 2>/dev/null | wc -l)
+  echo "paths under $diskdm: $paths"
+  if [ -n "$mapname" ] && [ "$paths" -eq 2 ]; then
+    pass multipath_map
+  else
+    fail multipath_map
+  fi
+fi
+
+# One path goes away: the kernel refuses all I/O on it, multipath has to carry
+# on through the other one.
+if [ "$scenario" = multipath ] && [ -n "$pathfail" ]; then
+  failed=$(ls "/sys/class/block/$diskdm/slaves" | head -1)
+  echo offline >"/sys/block/$failed/device/state"
+  echo "path $failed is $(cat /sys/block/$failed/device/state)"
+  if [ "$(cat /sys/block/$failed/device/state)" = offline ]; then pass path_offline; else fail path_offline; fi
+  # Reading the path itself must fail, so the layout cannot be using it.
+  if dd if=/dev/$failed of=/dev/null bs=512 count=1 2>/dev/null; then fail path_unusable; else pass path_unusable; fi
+fi
+
+# xfs refuses to be made smaller than 300 MB, so the other filesystems start
+# just above that.
+part_mb=100; grow_mb=200
+if [ "$fstype" != ext4 ]; then part_mb=310; grow_mb=360; fi
+
+# fs_label <device> prints the filesystem label, fs_bytes <device> the size of
+# the filesystem itself (not of the partition around it).
+fs_label() { blkid "$1" 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p'; }
+fs_bytes() {
+  if [ "$fstype" = ext4 ]; then
+    dumpe2fs -h "$1" 2>&1 | awk -F: '/^Block count/{c=$2} /^Block size/{s=$2} END{print c*s}'
+    return
+  fi
+  mkdir -p /mnt/fs
+  mount -o ro "$1" /mnt/fs || { echo 0; return; }
+  df -Pk /mnt/fs | awk 'NR==2{print $2*1024}'
+  umount /mnt/fs
+}
+
+# layout_test <step suffix> <disk path> <label> <function printing the data partition device>
+# Adds a partition labelled <label> to the disk, then grows the last partition
+# of the disk that carries <label>.
+layout_test() {
+  suffix=$1; path=$2; label=$3; datadev=$4
+
+  cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $path
+          init_disk: true
+        add_partitions:
+          - fsLabel: $label
+            pLabel: data
+            filesystem: $fstype
+            size: $part_mb
+YAML
+
+  cat >/tmp/expand.yaml <<YAML
+stages:
+  default:
+    - name: grow the last partition
+      layout:
+        device:
+          label: $label
+        expand_partition:
+          size: $grow_mb
+YAML
+
+  if [ "$phase" != 2 ]; then
+    if yip -s default /tmp/add.yaml; then
+      udevadm settle
+      dev=$($datadev) || dev=
+      fslabel=$(fs_label "$dev")
+      echo "partition $dev: filesystem label '$fslabel'"
+      if [ -n "$dev" ] && [ "$fslabel" = "$label" ]; then
+        pass add_partitions$suffix
+      else
+        fail add_partitions$suffix
+      fi
+    else
+      fail add_partitions$suffix
+    fi
+  fi
+
+  if [ "$phase" != 1 ]; then
+    if [ "$phase" = 2 ]; then
+      # After a reboot nobody ran kpartx, the partition has to be there again.
+      for i in $(seq 1 30); do $datadev >/dev/null 2>&1 && break; sleep 1; done
+      udevadm settle
+      if dev=$($datadev) && [ -n "$dev" ]; then
+        echo "partition after the reboot: $dev"
+        pass partition_after_reboot$suffix
+      else
+        fail partition_after_reboot$suffix
+      fi
+    fi
+    if yip -s default /tmp/expand.yaml; then
+      udevadm settle
+      dev=$($datadev) || dev=
+      bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+      fsbytes=$(fs_bytes "$dev")
+      echo "partition $dev: $bytes bytes, filesystem $fsbytes bytes"
+      if [ "$bytes" -ge $(((grow_mb - 10) * 1024 * 1024)) ] && [ "$fsbytes" -ge $((grow_mb * 80 / 100 * 1024 * 1024)) ]; then
+        pass expand_partition$suffix
+      else
+        fail expand_partition$suffix
+      fi
+    else
+      echo "devices after the failed stage:"; cat /proc/partitions; ls -l /dev/vd* /dev/sd* /dev/nvme* 2>&1
+      fail expand_partition$suffix
+    fi
+  fi
+}
+
+# The partition devices kpartx makes are dm devices, found through the holders
+# of the disk like yip does.
+data_device() {
+  for h in /sys/class/block/$diskdm/holders/*; do
+    [ -e "$h" ] || continue
+    case "$(cat "$h/dm/uuid")" in part1-*) echo "/dev/$(basename "$h")"; return 0 ;; esac
+  done
+  return 1
+}
+
+# Plain disks have kernel partitions, the label link points at them.
+label_device() { readlink -f "/dev/disk/by-label/$label"; }
+
+# luks_test <step suffix> <disk path> <function printing the partition device>
+# Puts the persistent filesystem inside a LUKS volume on a new partition. yip
+# must leave it alone: it cannot grow a filesystem it cannot reach through the
+# partition, and it must not fail the boot.
+luks_test() {
+  suffix=$1; path=$2; datadev=$3
+
+  cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $path
+          init_disk: true
+        add_partitions:
+          - fsLabel: RAWDATA
+            pLabel: persistent
+            filesystem: ext4
+            size: 100
+YAML
+  cat >/tmp/expand.yaml <<'YAML'
+stages:
+  default:
+    - name: grow the persistent partition
+      layout:
+        device:
+          label: COS_PERSISTENT
+        expand_partition:
+          size: 200
+YAML
+
+  yip -s default /tmp/add.yaml || { fail luks_setup$suffix; return; }
+  udevadm settle
+  label=RAWDATA
+  dev=$($datadev) || { fail luks_setup$suffix; return; }
+  printf secret >/tmp/key
+  cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+    --key-file /tmp/key "$dev" &&
+    cryptsetup open --key-file /tmp/key "$dev" crypt$suffix &&
+    mkfs.ext4 -q -L COS_PERSISTENT /dev/mapper/crypt$suffix || { fail luks_setup$suffix; return; }
+  udevadm trigger --action=change
+  udevadm settle
+  ls -l /dev/disk/by-label
+  before=$(blockdev --getsize64 "$dev")
+
+  if yip -s default /tmp/expand.yaml; then
+    pass luks_skipped$suffix
+  else
+    fail luks_skipped$suffix
+  fi
+  after=$(blockdev --getsize64 "$dev")
+  if [ "$before" = "$after" ]; then
+    pass luks_untouched$suffix
+  else
+    fail luks_untouched$suffix
+  fi
+}
+
+if [ "$scenario" = luks ]; then
+  by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
+  luks_test _virtio "$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRT0001)")" label_device
+  finish
+fi
+
+# Both disks get a partition named "data" (the GPT partition name behind
+# /dev/disk/by-partlabel/data), with a different filesystem label. That link
+# can point to only one of them, and the second disk must still be formatted
+# and nothing on the first one touched.
+if [ "$scenario" = twodisks ]; then
+  by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
+  disk_a=$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRTA001)")
+  disk_b=$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRTB001)")
+  for pair in "$disk_a AAAA" "$disk_b BBBB"; do
+    set -- $pair
+    cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $1
+          init_disk: true
+        add_partitions:
+          - fsLabel: $2
+            pLabel: data
+            filesystem: ext4
+            size: 100
+YAML
+    yip -s default /tmp/add.yaml || fail add_partitions_twodisks
+    udevadm settle
+  done
+  ls -l /dev/disk/by-partlabel
+  label_of() { dumpe2fs -h "$1" 2>&1 | awk -F': *' '/^Filesystem volume name/{print $2}'; }
+  echo "${disk_a}1 is '$(label_of ${disk_a}1)', ${disk_b}1 is '$(label_of ${disk_b}1)'"
+  if [ "$(label_of ${disk_a}1)" = AAAA ]; then pass first_disk_untouched; else fail first_disk_untouched; fi
+  if [ "$(label_of ${disk_b}1)" = BBBB ]; then pass second_disk_formatted; else fail second_disk_formatted; fi
+
+  # Install again on the first disk while the second one holds a "data"
+  # partition, the second disk must keep its filesystem.
+  cat >/tmp/add.yaml <<YAML
+stages:
+  default:
+    - name: add a partition
+      layout:
+        device:
+          path: $disk_a
+          init_disk: true
+        add_partitions:
+          - fsLabel: AAAA2
+            pLabel: data
+            filesystem: ext4
+            size: 100
+YAML
+  yip -s default /tmp/add.yaml || fail reinstall_first_disk
+  udevadm settle
+  ls -l /dev/disk/by-partlabel
+  echo "after the reinstall: ${disk_a}1 is '$(label_of ${disk_a}1)', ${disk_b}1 is '$(label_of ${disk_b}1)'"
+  if [ "$(label_of ${disk_a}1)" = AAAA2 ] && [ "$(label_of ${disk_b}1)" = BBBB ]; then pass reinstall_first_disk; else fail reinstall_first_disk; fi
+
+  cat >/tmp/expand.yaml <<'YAML'
+stages:
+  default:
+    - name: grow the partition of the second disk
+      layout:
+        device:
+          label: BBBB
+        expand_partition:
+          size: 200
+YAML
+  if yip -s default /tmp/expand.yaml; then
+    bytes=$(blockdev --getsize64 ${disk_b}1)
+    if [ "$bytes" -ge $((190 * 1024 * 1024)) ] && [ "$(blockdev --getsize64 ${disk_a}1)" -lt $((150 * 1024 * 1024)) ]; then
+      pass expand_second_disk
+    else
+      fail expand_second_disk
+    fi
+  else
+    fail expand_second_disk
+  fi
+  finish
+fi
+
+if [ "$scenario" = luks-dm ]; then
+  luks_test _dm "/dev/disk/by-id/dm-uuid-$diskuuid" data_device
+  finish
+fi
+
+if [ "$scenario" = plain ]; then
+  # The three kinds of disk the kernel names differently: sdX, nvme0n1 (its
+  # partitions have a "p" before the number) and vdX.
+  by_id() { ls /dev/disk/by-id | grep "$1" | grep -v -- -part | head -1; }
+  # Only the kinds of disk the host attached.
+  [ -n "$(by_id YIPSCSI0001)" ] && label=SCSIDATA && layout_test _scsi "/dev/disk/by-id/$(by_id YIPSCSI0001)" SCSIDATA label_device
+  [ -n "$(by_id YIPNVME0001)" ] && label=NVMEDATA && layout_test _nvme "/dev/disk/by-id/$(by_id YIPNVME0001)" NVMEDATA label_device
+  [ -n "$(by_id YIPVIRT0001)" ] && label=VIRTDATA && layout_test _virtio "$(readlink -f "/dev/disk/by-id/$(by_id YIPVIRT0001)")" VIRTDATA label_device
+  finish
+fi
+
+layout_test "" "/dev/disk/by-id/dm-uuid-$diskuuid" DATA data_device
+[ "$scenario" = multipath ] && { echo "multipath map after the layout:"; multipath -ll 2>&1; }
+
+finish
