@@ -145,6 +145,40 @@ func TestExpandLastPartitionUpdatesThePartitionMapOfDeviceMapperDisks(t *testing
 	}
 }
 
+// udev runs kpartx on a device-mapper disk when a process closes it after a
+// write, which is how the new table was written. Two kpartx runs on the same
+// map make the kernel reject one of them, so udev has to finish first.
+func TestExpandLastPartitionLetsUdevFinishBeforeUpdatingThePartitionMap(t *testing.T) {
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	dev := newGPTImage(t, "dm-0")
+	f := newFakeSysfs(t)
+	f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
+	useFakeSysfs(t, f)
+
+	if err := dev.AddPartitions([]schema.Partition{{PLabel: "data", Size: 100, FileSystem: "ext4"}}, l, &consoletests.TestConsole{}); err != nil {
+		t.Fatalf("AddPartitions() error = %v", err)
+	}
+
+	console := &consoletests.TestConsole{}
+	prevDetector, prevGrow := DefaultFilesystemDetector, DefaultGrowFsToMax
+	DefaultFilesystemDetector, DefaultGrowFsToMax = recordingDetector{}, recordingGrow{console}
+	t.Cleanup(func() { DefaultFilesystemDetector, DefaultGrowFsToMax = prevDetector, prevGrow })
+
+	if err := dev.ExpandLastPartition(l, 0, console); err != nil {
+		t.Fatalf("ExpandLastPartition() error = %v", err)
+	}
+
+	settle := commandIndex(console, "udevadm settle")
+	update := commandIndex(console, "kpartx -u "+dev.Device)
+	if update < 0 {
+		t.Fatalf("ExpandLastPartition() ran %q, want kpartx -u %s", console.Commands, dev.Device)
+	}
+	if settle < 0 || settle > update {
+		t.Errorf("udev was not settled before kpartx -u: %q", console.Commands)
+	}
+}
+
 func TestExpandLastPartitionDoesNotRunKpartxOnPlainDisks(t *testing.T) {
 	l := logrus.New()
 	l.SetOutput(io.Discard)

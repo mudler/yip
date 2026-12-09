@@ -890,9 +890,12 @@ func (dev *Disk) ExpandLastPartition(l logger.Interface, size uint64, console Co
 	syscall.Sync()
 	// The partition map of a device-mapper disk keeps its old size until
 	// kpartx updates it, and the filesystem cannot grow into space the map
-	// does not cover.
+	// does not cover. udev runs kpartx on the disk when the write above is
+	// closed, and the kernel rejects two kpartx runs on the same map at once,
+	// so let udev finish first.
 	isDM := sysfsBlock.isDeviceMapper(dev.Device)
 	if isDM {
+		_, _ = console.Run("udevadm settle")
 		if out, err := console.Run("kpartx -u " + dev.Device); err != nil {
 			_ = d.Close()
 			return fmt.Errorf("could not update the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
