@@ -569,6 +569,9 @@ func (dev *Disk) AddPartitions(parts []schema.Partition, l logger.Interface, con
 	}
 
 	if isDM {
+		// udev runs kpartx on the disk when the table was closed, and the kernel
+		// rejects two kpartx runs on the same map at once, so let udev finish first.
+		_, _ = console.Run("udevadm settle")
 		if out, err := console.Run("kpartx -a " + dev.Device); err != nil {
 			return fmt.Errorf("could not create the partition devices of %s with kpartx: %w: %s", dev.Device, err, out)
 		}

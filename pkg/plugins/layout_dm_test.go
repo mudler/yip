@@ -200,3 +200,24 @@ func TestExpandLastPartitionDoesNotRunKpartxOnPlainDisks(t *testing.T) {
 		t.Errorf("ExpandLastPartition() ran %q, want no kpartx", console.Commands)
 	}
 }
+
+// udev runs kpartx on a device-mapper disk when the writer of the table closes
+// it, and two kpartx runs on one map make the kernel reject one of them.
+func TestAddPartitionsLetsUdevFinishBeforeCreatingPartitionMaps(t *testing.T) {
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	dev := newGPTImage(t, "dm-0")
+	f := newFakeSysfs(t)
+	f.dmDisk("dm-0", "mpath-3600a0", "dm-5")
+	useFakeSysfs(t, f)
+
+	console := &consoletests.TestConsole{}
+	if err := dev.AddPartitions([]schema.Partition{{PLabel: "data", Size: 100, FileSystem: "ext4"}}, l, console); err != nil {
+		t.Fatalf("AddPartitions() error = %v", err)
+	}
+	settle := commandIndex(console, "udevadm settle")
+	add := commandIndex(console, "kpartx -a "+dev.Device)
+	if add < 0 || settle < 0 || settle > add {
+		t.Errorf("udev was not settled before kpartx -a: %q", console.Commands)
+	}
+}
