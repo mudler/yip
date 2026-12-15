@@ -43,6 +43,10 @@ func (c diskLockProbe) Run(cmd string, opts ...func(*exec.Cmd)) (string, error) 
 }
 
 // This are the reserved sectors in a GPT partition table (2048 sectors of 512 bytes)
+// extBlocksPerGroup4K is the blocks-per-group value mke2fs writes for 4 KiB
+// blocks: one bitmap block of 4096 bytes tracks 8*4096 blocks.
+const extBlocksPerGroup4K = 32768
+
 const reservedSectorsInBytes = uint64(2048 * diskfs.SectorSize512)
 
 // Test disks are 1GiB plus the 1MiB reserved at the start.
@@ -711,19 +715,19 @@ var _ = Describe("Layout", Label("layout"), func() {
 			}
 
 			By("leaving behind an ext4 superblock of 1000 4K blocks, as a boot that failed before the grow does")
-			writeSuperblock(1000, 32768)
+			writeSuperblock(1000, extBlocksPerGroup4K)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			Expect(grows).To(Equal(2))
 
 			By("growing it when it ends exactly one block group short")
-			writeSuperblock(partBlocks-32768, 32768)
+			writeSuperblock(partBlocks-extBlocksPerGroup4K, extBlocksPerGroup4K)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			Expect(grows).To(Equal(3))
 
 			By("leaving it alone when it ends less than a block group short, as mke2fs leaves a dropped tail group")
-			writeSuperblock(partBlocks-32767, 32768)
+			writeSuperblock(partBlocks-(extBlocksPerGroup4K-1), extBlocksPerGroup4K)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
-			writeSuperblock(partBlocks-256, 32768)
+			writeSuperblock(partBlocks-256, extBlocksPerGroup4K)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			Expect(grows).To(Equal(3))
 
@@ -733,7 +737,7 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(grows).To(Equal(3))
 
 			By("leaving it alone when the block size is out of range")
-			writeSuperblock(1000, 32768)
+			writeSuperblock(1000, extBlocksPerGroup4K)
 			patchSuperblock(0x18, 64)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			patchSuperblock(0x18, 7)
@@ -741,7 +745,7 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(grows).To(Equal(3))
 
 			By("reading the high block count word only on a 64bit filesystem")
-			writeSuperblock(1000, 32768)
+			writeSuperblock(1000, extBlocksPerGroup4K)
 			patchSuperblock(0x150, 1)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			Expect(grows).To(Equal(4))
@@ -750,14 +754,14 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(grows).To(Equal(4))
 
 			By("logging and passing the stage when the catch-up grow fails")
-			writeSuperblock(1000, 32768)
+			writeSuperblock(1000, extBlocksPerGroup4K)
 			growErr = errors.New("grow failed")
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			Expect(grows).To(Equal(5))
 			growErr = nil
 
 			By("not growing it again once it fills the partition")
-			writeSuperblock(partBlocks, 32768)
+			writeSuperblock(partBlocks, extBlocksPerGroup4K)
 			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
 			Expect(grows).To(Equal(5))
 			Expect(testConsole.Cmds.Len()).To(Equal(0))
@@ -818,7 +822,7 @@ var _ = Describe("Layout", Label("layout"), func() {
 			sb := make([]byte, 1024)
 			binary.LittleEndian.PutUint32(sb[0x04:], 1000)
 			binary.LittleEndian.PutUint32(sb[0x18:], 2)
-			binary.LittleEndian.PutUint32(sb[0x20:], 32768)
+			binary.LittleEndian.PutUint32(sb[0x20:], extBlocksPerGroup4K)
 			binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
 			f, err := os.OpenFile(rawDevicePath, os.O_RDWR, 0)
 			Expect(err).ToNot(HaveOccurred())

@@ -11,6 +11,10 @@ import (
 	"github.com/diskfs/go-diskfs/partition/gpt"
 )
 
+// extBlocksPerGroup4K is the blocks-per-group value mke2fs writes for 4 KiB
+// blocks: one bitmap block of 4096 bytes tracks 8*4096 blocks.
+const extBlocksPerGroup4K = 32768
+
 func TestExtFilesystemShortOnLargePartitions(t *testing.T) {
 	const tib = uint64(1) << 40
 	tests := []struct {
@@ -28,7 +32,7 @@ func TestExtFilesystemShortOnLargePartitions(t *testing.T) {
 		},
 		{
 			name:         "filesystem without 64bit well under its block count limit is short",
-			blocks:       math.MaxUint32 - 32768,
+			blocks:       math.MaxUint32 - extBlocksPerGroup4K,
 			logBlockSize: 2,
 			want:         true,
 		},
@@ -69,7 +73,7 @@ func TestExtFilesystemShortOnLargePartitions(t *testing.T) {
 			sb := make([]byte, 1024)
 			binary.LittleEndian.PutUint32(sb[0x04:], uint32(tt.blocks))
 			binary.LittleEndian.PutUint32(sb[0x18:], tt.logBlockSize)
-			binary.LittleEndian.PutUint32(sb[0x20:], 32768)
+			binary.LittleEndian.PutUint32(sb[0x20:], extBlocksPerGroup4K)
 			if !tt.noMagic {
 				binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
 			}
