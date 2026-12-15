@@ -1,6 +1,8 @@
 package plugins_test
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -503,6 +505,53 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(table2.Partitions[0].Size).To(Equal(maxFixedExpandSize))
 
 		})
+		It("Waits for the disk lock before expanding the last partition and releases it before udev settles", func() {
+			testConsole := diskLockProbe{TestConsoleMock: console.New(), path: rawDevicePath}
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			testConsole.AddCmd(console.CmdMock{Cmd: fmt.Sprintf("mkfs.ext2 /tmp/go-vfs-.*%s1", devicePath), UseRegexp: true})
+			Expect(Layout(l, schema.Stage{
+				Layout: schema.Layout{
+					Device: &schema.Device{Path: devicePath},
+					Parts:  []schema.Partition{{PLabel: label, Size: 512}},
+				},
+			}, fs, testConsole)).To(Succeed())
+
+			udevLock, err := os.Open(rawDevicePath)
+			Expect(err).ToNot(HaveOccurred())
+			defer udevLock.Close()
+			Expect(unix.Flock(int(udevLock.Fd()), unix.LOCK_SH)).To(Succeed())
+
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			done := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				done <- Layout(l, schema.Stage{
+					Layout: schema.Layout{
+						Device: &schema.Device{Path: devicePath},
+						Expand: &schema.Expand{Size: 0},
+					},
+				}, fs, testConsole)
+			}()
+
+			Consistently(done, 500*time.Millisecond).ShouldNot(Receive())
+			d, err := fileBackend.OpenFromPath(rawDevicePath, true)
+			Expect(err).ToNot(HaveOccurred())
+			table, err := gpt.Read(d, int(diskfs.SectorSize512), int(diskfs.SectorSize512))
+			Expect(d.Close()).To(Succeed())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(table.Partitions).To(HaveLen(1))
+			Expect(table.Partitions[0].Size).To(Equal(uint64(512*1024*1024) - reservedSectorsInBytes))
+
+			Expect(unix.Flock(int(udevLock.Fd()), unix.LOCK_UN)).To(Succeed())
+			Eventually(done, 10*time.Second).Should(Receive(BeNil()))
+			Expect(testConsole.Cmds.Len()).To(Equal(0))
+			d, err = fileBackend.OpenFromPath(rawDevicePath, true)
+			Expect(err).ToNot(HaveOccurred())
+			defer d.Close()
+			table, err = gpt.Read(d, int(diskfs.SectorSize512), int(diskfs.SectorSize512))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(table.Partitions[0].Size).To(Equal(maxExpandToAllSize))
+		})
 		It("Expands last partition to take all space", func() {
 			DefaultFilesystemDetector = MockFilesystemDetector{func(part *gpt.Partition, d *disk.Disk) (string, error) {
 				return "ext4", nil
@@ -613,6 +662,106 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(table3.Partitions).To(HaveLen(1))
 			Expect(table3.Partitions[0].Size).To(Equal(maxExpandToAllSize))
 		})
+		It("Grows an ext filesystem that does not fill a partition already at max", func() {
+			grows := 0
+			var growErr error
+			DefaultGrowFsToMax = MockGrowFSToMax{func(device string, filesystem string) error {
+				grows++
+				Expect(filesystem).To(Equal(Ext4))
+				return growErr
+			}}
+			testConsole := console.New()
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			testConsole.AddCmd(console.CmdMock{Cmd: fmt.Sprintf("mkfs.ext2 /tmp/go-vfs-.*%s1", devicePath), UseRegexp: true})
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			Expect(Layout(l, schema.Stage{
+				Layout: schema.Layout{
+					Device: &schema.Device{Path: devicePath},
+					Parts:  []schema.Partition{{PLabel: label, Size: 512}},
+				},
+			}, fs, testConsole)).To(Succeed())
+			expand := schema.Stage{Layout: schema.Layout{Device: &schema.Device{Path: devicePath}, Expand: &schema.Expand{}}}
+			By("failing the stage when the grow that follows a partition grow fails")
+			growErr = errors.New("grow failed")
+			Expect(Layout(l, expand, fs, testConsole)).To(MatchError(ContainSubstring("grow failed")))
+			Expect(grows).To(Equal(1))
+			growErr = nil
+
+			partBlocks := uint32(maxExpandToAllSize / 4096)
+			writeSuperblock := func(blocks, blocksPerGroup uint32) {
+				sb := make([]byte, 1024)
+				binary.LittleEndian.PutUint32(sb[0x04:], blocks)
+				binary.LittleEndian.PutUint32(sb[0x18:], 2)
+				binary.LittleEndian.PutUint32(sb[0x20:], blocksPerGroup)
+				binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
+				f, err := os.OpenFile(rawDevicePath, os.O_RDWR, 0)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = f.WriteAt(sb, int64(reservedSectorsInBytes)+1024)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(f.Close()).To(Succeed())
+			}
+			patchSuperblock := func(offset int64, value uint32) {
+				v := make([]byte, 4)
+				binary.LittleEndian.PutUint32(v, value)
+				f, err := os.OpenFile(rawDevicePath, os.O_RDWR, 0)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = f.WriteAt(v, int64(reservedSectorsInBytes)+1024+offset)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(f.Close()).To(Succeed())
+			}
+
+			By("leaving behind an ext4 superblock of 1000 4K blocks, as a boot that failed before the grow does")
+			writeSuperblock(1000, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(2))
+
+			By("growing it when it ends exactly one block group short")
+			writeSuperblock(partBlocks-32768, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("leaving it alone when it ends less than a block group short, as mke2fs leaves a dropped tail group")
+			writeSuperblock(partBlocks-32767, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			writeSuperblock(partBlocks-256, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("leaving it alone when the superblock has no block group size")
+			writeSuperblock(1000, 0)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("leaving it alone when the block size is out of range")
+			writeSuperblock(1000, 32768)
+			patchSuperblock(0x18, 64)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			patchSuperblock(0x18, 7)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(3))
+
+			By("reading the high block count word only on a 64bit filesystem")
+			writeSuperblock(1000, 32768)
+			patchSuperblock(0x150, 1)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(4))
+			patchSuperblock(0x60, 0x80)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(4))
+
+			By("logging and passing the stage when the catch-up grow fails")
+			writeSuperblock(1000, 32768)
+			growErr = errors.New("grow failed")
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(5))
+			growErr = nil
+
+			By("not growing it again once it fills the partition")
+			writeSuperblock(partBlocks, 32768)
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grows).To(Equal(5))
+			Expect(testConsole.Cmds.Len()).To(Equal(0))
+		})
 		It("Expands last partition after creating the partitions", func() {
 			testConsole := console.New()
 			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
@@ -639,6 +788,45 @@ var _ = Describe("Layout", Label("layout"), func() {
 			Expect(deviceLabel).To(Equal("FAKELABEL"))
 			Expect(table.Partitions[0].Size).To(Equal(maxFixedExpandSize))
 
+		})
+		It("Grows the last partition by its GPT entry number when an earlier entry is empty", func() {
+			var grown []string
+			DefaultGrowFsToMax = MockGrowFSToMax{func(device string, filesystem string) error {
+				grown = append(grown, device)
+				return nil
+			}}
+			d, err := diskfs.Open(rawDevicePath)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(d.Partition(&gpt.Table{
+				ProtectiveMBR:      true,
+				LogicalSectorSize:  int(d.LogicalBlocksize),
+				PhysicalSectorSize: int(d.PhysicalBlocksize),
+				Partitions: []*gpt.Partition{
+					{Index: 1, Start: 2048, End: 206847, Type: gpt.LinuxFilesystem, Name: "first"},
+					{Index: 3, Start: 206848, End: 411647, Type: gpt.LinuxFilesystem, Name: "third"},
+				},
+			})).To(Succeed())
+			Expect(d.Close()).To(Succeed())
+
+			testConsole := console.New()
+			testConsole.AddCmd(console.CmdMock{Cmd: "udevadm trigger && udevadm settle"})
+			expand := schema.Stage{Layout: schema.Layout{Device: &schema.Device{Path: devicePath}, Expand: &schema.Expand{}}}
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grown).To(ConsistOf(HaveSuffix(devicePath + "3")))
+
+			By("growing a short ext filesystem on the same partition once it spans the disk")
+			sb := make([]byte, 1024)
+			binary.LittleEndian.PutUint32(sb[0x04:], 1000)
+			binary.LittleEndian.PutUint32(sb[0x18:], 2)
+			binary.LittleEndian.PutUint32(sb[0x20:], 32768)
+			binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
+			f, err := os.OpenFile(rawDevicePath, os.O_RDWR, 0)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = f.WriteAt(sb, 206848*int64(diskfs.SectorSize512)+1024)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(f.Close()).To(Succeed())
+			Expect(Layout(l, expand, fs, testConsole)).To(Succeed())
+			Expect(grown).To(HaveExactElements(HaveSuffix(devicePath+"3"), HaveSuffix(devicePath+"3")))
 		})
 		It("Expands last partition with XFS fs", func() {
 			testConsole := console.New()
