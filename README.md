@@ -374,13 +374,13 @@ Adds or modifies users. Each entry is keyed by username and takes the following 
 - **homedir**: Home directory. Defaults to `/home/<name>`.
 - **no_create_home**: Boolean. Skip home directory creation.
 - **primary_group**: Primary group name. Defaults to a new group named after the user.
-- **groups**: List of additional groups the user belongs to.
+- **groups**: List of additional groups the user belongs to. Also applied to a user that already exists. A group that does not exist is skipped with a warning.
 - **no_user_group**: Boolean. Skip creating the per-user primary group.
 - **ssh_authorized_keys**: List of public SSH keys to add for this user. Entries in `github:<name>` / `gitlab:<name>` form are resolved by fetching the user's public keys from the corresponding service.
 - **system**: Boolean. Create a system account (no home directory).
 - **no_log_init**: Boolean. Skip initializing lastlog and faillog.
 - **shell**: Login shell.
-- **lock_passwd**: Boolean. Lock the account password (equivalent to setting `!` in `/etc/shadow`).
+- **lock_passwd**: Boolean. Lock the account password (equivalent to setting `!` in `/etc/shadow`). Only applied when yip creates the user: it is ignored, with a warning, for a user that already exists.
 - **uid**: Numeric user id. When set, the user is created with this exact uid — no free-uid search and no home-directory-owner reuse. Useful on immutable systems where `/etc/passwd` is regenerated on every boot but `/home` is persisted, to keep file ownership stable.
 - **gid**: Numeric group id for the user's own primary group. When set (and `primary_group` is empty), the primary group is created with this exact gid. If `primary_group` is set too, that group's existing gid is used and `gid` is ignored.
 - **subuid**: Subordinate user ID range in `start:count` format. Yip creates or replaces the user's entry in `/etc/subuid`.
