@@ -148,7 +148,38 @@ func groupGIDInUse(etcgroup string, gid int) bool {
 	return false
 }
 
-func createUser(fs vfs.FS, u schema.User, console Console) error {
+// addUserToGroups adds username to each of the given groups, keeping the members
+// they already have. A group that does not exist is skipped with a warning.
+func addUserToGroups(l logger.Interface, fs vfs.FS, username string, groups []string) error {
+	if len(groups) == 0 {
+		return nil
+	}
+
+	etcgroup, err := fs.RawPath("/etc/group")
+	if err != nil {
+		return errors.Wrap(err, "getting rawpath for /etc/group")
+	}
+	existing, err := entities.ParseGroup(etcgroup)
+	if err != nil {
+		return errors.Wrap(err, "parsing /etc/group")
+	}
+
+	var errs error
+	for _, name := range groups {
+		group, ok := existing[name]
+		if !ok {
+			l.Warnf("Not adding user '%s' to group '%s': the group does not exist", username, name)
+			continue
+		}
+		group.Users = username
+		if err := group.Apply(etcgroup, false); err != nil {
+			errs = multierror.Append(errs, errors.Wrapf(err, "adding user '%s' to group '%s'", username, name))
+		}
+	}
+	return errs
+}
+
+func createUser(l logger.Interface, fs vfs.FS, u schema.User, console Console) error {
 	pass := u.PasswordHash
 	if u.LockPasswd {
 		pass = "!"
@@ -325,17 +356,7 @@ func createUser(fs vfs.FS, u schema.User, console Console) error {
 		os.Chown(homedir, uid, gid)
 	}
 
-	groups, _ = entities.ParseGroup(etcgroup)
-	for name, group := range groups {
-		for _, w := range u.Groups {
-			if w == name {
-				group.Users = u.Name
-				group.Apply(etcgroup, false)
-			}
-		}
-	}
-
-	return nil
+	return addUserToGroups(l, fs, u.Name, u.Groups)
 }
 
 func setUserPass(fs vfs.FS, username, password string) error {
@@ -431,12 +452,20 @@ func User(l logger.Interface, s schema.Stage, fs vfs.FS, console Console) error 
 		r := s.Users[k]
 		r.Name = k
 		if !r.Exists() {
-			if err := createUser(fs, r, console); err != nil {
+			if err := createUser(l, fs, r, console); err != nil {
 				errs = multierror.Append(errs, err)
 			}
-		} else if r.PasswordHash != "" {
-			if err := setUserPass(fs, r.Name, r.PasswordHash); err != nil {
-				return err
+		} else {
+			if r.PasswordHash != "" {
+				if err := setUserPass(fs, r.Name, r.PasswordHash); err != nil {
+					return err
+				}
+			}
+			if r.LockPasswd {
+				l.Warnf("Ignoring lock_passwd for user '%s': the user already exists", r.Name)
+			}
+			if err := addUserToGroups(l, fs, r.Name, r.Groups); err != nil {
+				errs = multierror.Append(errs, err)
 			}
 		}
 

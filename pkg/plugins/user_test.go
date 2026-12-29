@@ -27,6 +27,7 @@ import (
 	"github.com/onsi/gomega/format"
 	"github.com/onsi/gomega/types"
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/twpayne/go-vfs/v5"
 	"github.com/twpayne/go-vfs/v5/vfst"
 )
@@ -556,6 +557,88 @@ rancher:$6$2SMtYvSg$wL/zzuT4m3uYkHWO1Rl4x5U6BeGu9IfzIafueinxnNgLFHI34En35gu9evtl
 			Expect(string(group)).Should(Equal("admin:x:1000:admin,bar,baz\nbar:x:1001:bar\nbaz:x:1002:baz\n"))
 
 		})
+
+		It("adds an existing user to the requested groups, keeping the other members", func() {
+			fs, cleanup, err := vfst.NewTestFS(map[string]interface{}{
+				"/etc/passwd": existingPasswd,
+				"/etc/shadow": "root:$fkekofe:19000:0:99999:7:::\n",
+				"/etc/group":  "admin:x:900:foo\nplugdev:x:46:\nother:x:47:foo\n",
+			})
+			Expect(err).ShouldNot(HaveOccurred())
+			defer cleanup()
+
+			// Twice, because a stage runs again on every boot
+			for i := 0; i < 2; i++ {
+				err = User(l, schema.Stage{Users: map[string]schema.User{
+					"root": {Groups: []string{"admin", "plugdev"}},
+				}}, fs, &testConsole)
+				Expect(err).ShouldNot(HaveOccurred())
+			}
+
+			group, err := fs.ReadFile("/etc/group")
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(string(group)).To(Equal("admin:x:900:foo,root\nplugdev:x:46:root\nother:x:47:foo\n"))
+
+			shadow, err := fs.ReadFile("/etc/shadow")
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(string(shadow)).To(Equal("root:$fkekofe:19000:0:99999:7:::\n"))
+		})
+
+		DescribeTable("warns about a group that does not exist and applies the others",
+			func(username string) {
+				fs, cleanup, err := vfst.NewTestFS(map[string]interface{}{
+					"/etc/passwd": existingPasswd,
+					"/etc/shadow": "",
+					"/etc/group":  "admin:x:900:\n",
+				})
+				Expect(err).ShouldNot(HaveOccurred())
+				defer cleanup()
+
+				logger, hook := logrustest.NewNullLogger()
+				err = User(logger, schema.Stage{Users: map[string]schema.User{
+					username: {Groups: []string{"plugdev", "admin"}},
+				}}, fs, &testConsole)
+				Expect(err).ShouldNot(HaveOccurred())
+
+				group, err := fs.ReadFile("/etc/group")
+				Expect(err).ShouldNot(HaveOccurred())
+				Expect(string(group)).To(ContainSubstring("admin:x:900:" + username + "\n"))
+				Expect(string(group)).ToNot(ContainSubstring("plugdev"))
+
+				Expect(hook.AllEntries()).To(HaveLen(1))
+				Expect(hook.LastEntry().Level).To(Equal(logrus.WarnLevel))
+				Expect(hook.LastEntry().Message).To(And(ContainSubstring("plugdev"), ContainSubstring(username)))
+			},
+			Entry("for an existing user", "root"),
+			Entry("for a new user", "yiptestuser"),
+		)
+
+		DescribeTable("warns when lock_passwd is ignored because the user exists",
+			func(username string, lock bool, warnings int) {
+				fs, cleanup, err := vfst.NewTestFS(map[string]interface{}{
+					"/etc/passwd": existingPasswd,
+					"/etc/shadow": "",
+					"/etc/group":  "",
+				})
+				Expect(err).ShouldNot(HaveOccurred())
+				defer cleanup()
+
+				logger, hook := logrustest.NewNullLogger()
+				err = User(logger, schema.Stage{Users: map[string]schema.User{
+					username: {PasswordHash: "$fkekofe", LockPasswd: lock},
+				}}, fs, &testConsole)
+				Expect(err).ShouldNot(HaveOccurred())
+
+				Expect(hook.AllEntries()).To(HaveLen(warnings))
+				if warnings > 0 {
+					Expect(hook.LastEntry().Level).To(Equal(logrus.WarnLevel))
+					Expect(hook.LastEntry().Message).To(And(ContainSubstring("lock_passwd"), ContainSubstring(username)))
+				}
+			},
+			Entry("existing user, lock requested", "root", true, 1),
+			Entry("existing user, no lock requested", "root", false, 0),
+			Entry("new user, the lock is applied", "yiptestuser", true, 0),
+		)
 
 		It("Recreates users with the same UID() and in order", func() {
 			fs, cleanup, err := vfst.NewTestFS(map[string]interface{}{"/etc/passwd": existingPasswd,
