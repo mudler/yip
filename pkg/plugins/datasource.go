@@ -35,50 +35,65 @@ func unique(stringSlice []string) []string {
 	return list
 }
 
-func DataSources(l logger.Interface, s schema.Stage, fs vfs.FS, console Console) error {
-	var AvailableProviders []prv.Provider
-	var CdromProviders []prv.Provider
+// groupProviders turns the configured provider names into the providers to
+// probe, in two groups.
+//
+// The local group is probed one at a time, in order, and the first provider
+// that has user-data ends the search: seed disks (cdrom and config-drive) come
+// first, then VMware guestinfo. guestinfo is read through the hypervisor
+// backdoor, not the network, and its probe returns false at once when the
+// machine is not a VMware guest, so trying it before the network group costs
+// nothing elsewhere and spares a vSphere guest the wait for every network
+// provider to time out. A seed disk still wins over guestinfo.
+//
+// The network group is probed in parallel once the local group found nothing.
+func groupProviders(l logger.Interface, names []string, path string) (local, network []prv.Provider) {
+	var seedDisks, hypervisor []prv.Provider
+	for _, name := range unique(names) {
+		switch {
+		case name == "aws":
+			network = append(network, prv.NewAWS(l))
+		case name == "azure":
+			network = append(network, prv.NewAzure(l))
+		case name == "gcp":
+			network = append(network, prv.NewGCP(l))
+		case name == "hetzner":
+			network = append(network, prv.NewHetzner(l))
+		case name == "openstack":
+			network = append(network, prv.NewOpenstack(l))
+		case name == "packet":
+			network = append(network, prv.NewPacket(l))
+		case name == "scaleway":
+			network = append(network, prv.NewScaleway(l))
+		case name == "vultr":
+			network = append(network, prv.NewVultr(l))
+		case name == "digitalocean":
+			network = append(network, prv.NewDigitalOcean(l))
+		case name == "metaldata":
+			network = append(network, prv.NewMetalData(l))
+		case name == "maas":
+			network = append(network, prv.NewMAAS(l))
+		case name == "vmware":
+			hypervisor = append(hypervisor, prv.NewVMware(l))
+		case name == "cdrom":
+			seedDisks = append(seedDisks, prv.ListCDROMs(l)...)
+		case name == "config-drive":
+			seedDisks = append(seedDisks, prv.ListConfigDrives(l)...)
+		case name == "file" && path != "":
+			network = append(network, prv.FileProvider(path))
+		}
+	}
+	return append(seedDisks, hypervisor...), network
+}
 
+func DataSources(l logger.Interface, s schema.Stage, fs vfs.FS, console Console) error {
 	if s.DataSources.Providers == nil || len(s.DataSources.Providers) == 0 {
 		return nil
 	}
 	// Avoid duplication
 	uniqueProviders := unique(s.DataSources.Providers)
 
-	for _, dSProviders := range uniqueProviders {
-		switch {
-		case dSProviders == "aws":
-			AvailableProviders = append(AvailableProviders, prv.NewAWS(l))
-		case dSProviders == "azure":
-			AvailableProviders = append(AvailableProviders, prv.NewAzure(l))
-		case dSProviders == "gcp":
-			AvailableProviders = append(AvailableProviders, prv.NewGCP(l))
-		case dSProviders == "hetzner":
-			AvailableProviders = append(AvailableProviders, prv.NewHetzner(l))
-		case dSProviders == "openstack":
-			AvailableProviders = append(AvailableProviders, prv.NewOpenstack(l))
-		case dSProviders == "packet":
-			AvailableProviders = append(AvailableProviders, prv.NewPacket(l))
-		case dSProviders == "scaleway":
-			AvailableProviders = append(AvailableProviders, prv.NewScaleway(l))
-		case dSProviders == "vultr":
-			AvailableProviders = append(AvailableProviders, prv.NewVultr(l))
-		case dSProviders == "digitalocean":
-			AvailableProviders = append(AvailableProviders, prv.NewDigitalOcean(l))
-		case dSProviders == "metaldata":
-			AvailableProviders = append(AvailableProviders, prv.NewMetalData(l))
-		case dSProviders == "maas":
-			AvailableProviders = append(AvailableProviders, prv.NewMAAS(l))
-		case dSProviders == "vmware":
-			AvailableProviders = append(AvailableProviders, prv.NewVMware(l))
-		case dSProviders == "cdrom":
-			CdromProviders = append(CdromProviders, prv.ListCDROMs(l)...)
-		case dSProviders == "config-drive":
-			CdromProviders = append(CdromProviders, prv.ListConfigDrives(l)...)
-		case dSProviders == "file" && s.DataSources.Path != "":
-			AvailableProviders = append(AvailableProviders, prv.FileProvider(s.DataSources.Path))
-		}
-	}
+	LocalProviders, AvailableProviders := groupProviders(l, uniqueProviders, s.DataSources.Path)
 
 	if err := EnsureDirectories(l, schema.Stage{
 		Directories: []schema.Directory{
@@ -101,8 +116,8 @@ func DataSources(l logger.Interface, s schema.Stage, fs vfs.FS, console Console)
 		l.Debugf("Full provider list: %s", AvailableProviders)
 	}
 
-	// Run first cdrom providers
-	for _, p = range CdromProviders {
+	// Run first the local providers: seed disks, then hypervisor guestinfo
+	for _, p = range LocalProviders {
 		l.Debugf("Starting provider %s", p.String())
 		if p.Probe() {
 			userdata, err = p.Extract()
@@ -115,7 +130,7 @@ func DataSources(l logger.Interface, s schema.Stage, fs vfs.FS, console Console)
 		l.Debugf("Didnt found userdata from %s", p.String())
 	}
 
-	// If we haven't found the userdata on cdroms, continue with the other datasources
+	// If we haven't found the userdata locally, continue with the other datasources
 	if userdata == nil {
 		userdataDone := make(chan []byte, len(uniqueProviders))
 		var wg sync.WaitGroup
