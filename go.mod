@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/apex/log v1.9.0
-	github.com/cavaliergopher/grab/v3 v3.0.1
+	github.com/cavaliergopher/grab/v3 v3.1.0
 	github.com/containerd/containerd/v2 v2.4.3
 	github.com/denisbrodbeck/machineid v1.0.1
 	github.com/diskfs/go-diskfs v1.9.6
